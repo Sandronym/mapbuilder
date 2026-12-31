@@ -36,6 +36,8 @@ export class MapStage {
     this.activeDrawPoints = [];
     this.dragVertex = null; // { feature, index }
     this.dragOriginal = null;
+    this.activePointers = new Map();
+    this.pinchStart = null;
     this.rafId = null;
 
     this.bindEvents();
@@ -284,6 +286,24 @@ export class MapStage {
 
     this.overlayCanvas.addEventListener('pointerdown', (e) => {
       this.overlayCanvas.setPointerCapture(e.pointerId);
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // Two-finger pinch-to-zoom & pan on Android/touch screens
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.dragMode = 'pinch';
+        this.activeDrawPoints = [];
+        this.pinchStart = {
+          dist: Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+          cx: (pts[0].x + pts[1].x) * 0.5,
+          cy: (pts[0].y + pts[1].y) * 0.5,
+          zoom: state.zoom,
+          panX: state.panX,
+          panY: state.panY,
+        };
+        return;
+      }
+
       const [mx, my] = this.clientToMap(e.clientX, e.clientY);
 
       // Compare split slider drag
@@ -407,6 +427,21 @@ export class MapStage {
     });
 
     this.overlayCanvas.addEventListener('pointermove', (e) => {
+      if (this.activePointers.has(e.pointerId)) {
+        this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (this.dragMode === 'pinch' && this.activePointers.size >= 2 && this.pinchStart) {
+        const pts = Array.from(this.activePointers.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const cx = (pts[0].x + pts[1].x) * 0.5;
+        const cy = (pts[0].y + pts[1].y) * 0.5;
+        state.zoom = clamp(Math.round(this.pinchStart.zoom * (dist / this.pinchStart.dist) * 100) / 100, 0.25, 3.6);
+        state.panX = this.pinchStart.panX + (cx - this.pinchStart.cx);
+        state.panY = this.pinchStart.panY + (cy - this.pinchStart.cy);
+        this.applyTransform();
+        return;
+      }
+
       const [mx, my] = this.clientToMap(e.clientX, e.clientY);
       this.onCoords?.(Math.round(mx), Math.round(my));
 
@@ -489,7 +524,15 @@ export class MapStage {
       }
     });
 
-    const finishDrag = () => {
+    const finishDrag = (e) => {
+      if (e?.pointerId !== undefined) this.activePointers.delete(e.pointerId);
+      if (this.dragMode === 'pinch') {
+        if (this.activePointers.size < 2) {
+          this.dragMode = null;
+          this.pinchStart = null;
+        }
+        return;
+      }
       if (this.dragMode === 'pan') {
         this.overlayCanvas.style.cursor = this.spaceDown ? 'grab' : 'default';
       } else if (this.dragMode === 'vertex' || (this.dragMode === 'move' && this.hasPushedMove)) {

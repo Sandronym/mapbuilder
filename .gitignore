@@ -1,6 +1,11 @@
 data/config.local.json
 data/projects/*.tmp
 data/styles/*.tmp
+dist/
+android/build/
+*.apk
+*.jks
+*.keystore
 *.log
 .DS_Store
 tmp/

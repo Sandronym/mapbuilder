@@ -12,6 +12,7 @@ import { analyzeStyleFromImageData } from '/shared/importers/styleAnalyzer.js';
 import { importSvgToMapDocument } from '/shared/importers/svgImporter.js';
 import { getDemoMap } from '/shared/presets/demoMaps.js';
 import { DEFAULT_FILTERS, FILTER_PRESETS } from '/shared/renderer/filterEngine.js';
+import { BUILTIN_STYLES } from '/shared/schema/styleSpec.js';
 import { makeId } from '/shared/schema/mapDocument.js';
 import { api } from './api.js';
 import { MapStage } from './canvas/mapStage.js';
@@ -117,7 +118,31 @@ function dataUrlToImageData(dataUrl, maxW = 560) {
   });
 }
 
-function downloadBlob(blob, filename) {
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result || '');
+      const comma = str.indexOf(',');
+      resolve(comma >= 0 ? str.slice(comma + 1) : str);
+    };
+    reader.onerror = () => reject(new Error('Export-Daten konnten nicht kodiert werden.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function downloadBlob(blob, filename) {
+  if (window.AndroidBridge?.saveExport) {
+    try {
+      const b64 = await blobToBase64(blob);
+      const savedPath = window.AndroidBridge.saveExport(filename, blob.type || 'application/octet-stream', b64);
+      showToast(`Gespeichert: ${savedPath || filename}`, 'success');
+      return;
+    } catch (err) {
+      showToast(`Speicherfehler: ${err.message}`, 'error');
+      return;
+    }
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -362,8 +387,28 @@ function bindLeftPanelHandlers() {
       osmBtn.textContent = 'Lade Kartendaten...';
       try {
         const res = await api.extractOsm({ ...state.worldPicker.bbox, title: state.worldPicker.name });
-        replaceDocument({ ...res.document, styleId: state.activeStyle.id });
-        showToast(res.notice, res.source === 'overpass' ? 'success' : 'info');
+        let nextDoc = res.document;
+        let notice = res.notice;
+        if (!nextDoc && res.elements) {
+          nextDoc = importGeoJsonToMapDocument(res, { title: state.worldPicker.name, styleId: state.activeStyle.id });
+          notice = `${res.elements.length} echte OSM-Elemente geladen.`;
+        } else if (!nextDoc) {
+          const b = state.worldPicker.bbox;
+          const cLat = (b.south + b.north) * 0.5;
+          const cLon = (b.west + b.east) * 0.5;
+          const seed = Math.abs(Math.round(cLat * 1000 + cLon * 313));
+          const prompt = cLat > 55
+            ? 'Fjordküste mit Schnee, Nadelwäldern, Seen und Häfen'
+            : (cLat > 44 && cLat < 49 && cLon > 5 && cLon < 17)
+              ? 'Hochgebirge im Zentrum mit Flüssen, Seen, Wäldern, Burgen und Städten'
+              : 'Küste mit Gebirge, Wäldern, Flüssen, Städten und Burgen';
+          nextDoc = generateMapFromPrompt(prompt, { seed, detail: 0.8, styleId: state.activeStyle.id });
+          nextDoc.title = state.worldPicker.name || `Region ${cLat.toFixed(1)}° / ${cLon.toFixed(1)}°`;
+          nextDoc.ornaments.cartouche.title = nextDoc.title;
+          notice = res.notice || 'Deterministische Regionalkarte erstellt.';
+        }
+        replaceDocument({ ...nextDoc, styleId: state.activeStyle.id });
+        showToast(notice, res.source === 'overpass' ? 'success' : 'info');
       } catch (err) {
         showToast(err.message, 'error');
       } finally {
@@ -645,9 +690,16 @@ function bindLeftPanelHandlers() {
   if (exPng) {
     exPng.onclick = () => {
       const dataUrl = stage.exportPngDataUrl(state.exportScale);
+      const filename = `${slugTitle()}-${state.exportScale}x.png`;
+      if (window.AndroidBridge?.saveExport) {
+        const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+        const savedPath = window.AndroidBridge.saveExport(filename, 'image/png', b64);
+        showToast(`PNG gespeichert: ${savedPath || filename}`, 'success');
+        return;
+      }
       const a = document.createElement('a');
       a.href = dataUrl;
-      a.download = `${slugTitle()}-${state.exportScale}x.png`;
+      a.download = filename;
       a.click();
       showToast('PNG exportiert!', 'success');
     };
@@ -836,10 +888,25 @@ async function loadProjectList() {
 }
 
 // Topbar & Floating Toolbar Wiring
+const isMobileViewport = () => window.matchMedia('(max-width: 960px)').matches;
+const toggleLeftBtn = document.getElementById('btn-toggle-left');
+if (toggleLeftBtn) {
+  toggleLeftBtn.onclick = () => {
+    workspaceEl.classList.toggle('mobile-left-open');
+    workspaceEl.classList.remove('mobile-right-open');
+    toggleLeftBtn.classList.toggle('active', workspaceEl.classList.contains('mobile-left-open'));
+  };
+}
+
 document.querySelectorAll('.phase-tab').forEach((btn) => {
   btn.onclick = () => {
     state.phase = btn.dataset.phase;
     if (state.phase !== 'edit') state.activeTool = 'select';
+    if (isMobileViewport()) {
+      workspaceEl.classList.add('mobile-left-open');
+      workspaceEl.classList.remove('mobile-right-open');
+      if (toggleLeftBtn) toggleLeftBtn.classList.add('active');
+    }
     refreshPanels();
     stage.renderOverlay();
   };
@@ -867,11 +934,25 @@ document.getElementById('btn-settings').onclick = () => {
 };
 document.getElementById('btn-save').onclick = saveCurrentProject;
 document.getElementById('btn-toggle-inspector').onclick = (e) => {
+  if (isMobileViewport()) {
+    workspaceEl.classList.toggle('mobile-right-open');
+    workspaceEl.classList.remove('mobile-left-open');
+    e.currentTarget.classList.toggle('active', workspaceEl.classList.contains('mobile-right-open'));
+    return;
+  }
   state.inspectorOpen = !state.inspectorOpen;
   workspaceEl.classList.toggle('inspector-hidden', !state.inspectorOpen);
   e.currentTarget.classList.toggle('active', state.inspectorOpen);
   setTimeout(() => stage.fitToViewport(), 40);
 };
+
+// Tap on map stage closes open mobile drawers cleanly
+document.getElementById('overlay-canvas').addEventListener('pointerdown', () => {
+  if (isMobileViewport()) {
+    workspaceEl.classList.remove('mobile-left-open', 'mobile-right-open');
+    if (toggleLeftBtn) toggleLeftBtn.classList.remove('active');
+  }
+});
 
 // Zoom controls
 document.getElementById('btn-zoom-in').onclick = () => {
@@ -981,8 +1062,9 @@ async function init() {
       api.listProjects(),
     ]);
     state.config = cfgRes;
-    if (Array.isArray(stylesRes.styles) && stylesRes.styles.length > 0) {
-      state.styles = stylesRes.styles;
+    if (Array.isArray(stylesRes.styles)) {
+      const custom = stylesRes.styles.filter((s) => s && !s.builtin && !BUILTIN_STYLES.some((b) => b.id === s.id));
+      state.styles = [...BUILTIN_STYLES, ...custom];
       const cur = state.styles.find((s) => s.id === state.activeStyle.id);
       if (cur) state.activeStyle = structuredClone(cur);
     }
