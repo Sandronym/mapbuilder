@@ -1,6 +1,6 @@
 {
   "name": "mapbuilder",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Generative cartography studio with canonical vector IR, pluggable procedural style renderers, and multi-source importers.",
   "type": "module",
   "engines": {

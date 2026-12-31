@@ -46,6 +46,8 @@ export function exportMapToGeoJson(doc) {
       height: doc.height,
       styleId: doc.styleId,
       seed: doc.seed,
+      coordinateSpace: 'pixel',
+      yAxis: 'up',
     },
     features,
   };

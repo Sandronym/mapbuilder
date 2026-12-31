@@ -460,6 +460,16 @@ export function normalizeMapDocument(raw) {
     };
   }
 
+  // Persist fine-tuned style overrides alongside the document so style-lab
+  // tweaks survive save/reload (kept opaque here; validated by styleSpec).
+  if (raw?.styleOverride && typeof raw.styleOverride === 'object' && !Array.isArray(raw.styleOverride)) {
+    try {
+      base.styleOverride = JSON.parse(JSON.stringify(raw.styleOverride));
+    } catch {
+      // ignore non-serializable override
+    }
+  }
+
   base.updatedAt = raw?.updatedAt || new Date().toISOString();
   return base;
 }

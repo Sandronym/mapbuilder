@@ -1,12 +1,13 @@
 /**
  * Renders the 5 Left-Panel Phase Views (Eingabe, Bearbeiten, Stile & Labor, Filter, Export)
- * and the Right Contextual Inspector (Ebenen + Objekt-Inspektor).
+ * and the Right Contextual Inspector (Ansicht, Ebenen + Objekt-Inspektor).
  */
 
 import { DEMO_PRESETS } from '/shared/presets/demoMaps.js';
 import { FILTER_PRESETS } from '/shared/renderer/filterEngine.js';
 import { renderMapToCanvas } from '/shared/renderer/mapRenderer.js';
 import { ELEMENT_CATALOG, LAYER_GROUPS } from '/shared/schema/mapDocument.js';
+import { icon } from '../icons.js';
 import { findFeatureById } from '../state.js';
 import { WORLD_PRESETS } from './worldMapPicker.js';
 
@@ -25,19 +26,29 @@ const PROMPT_CHIPS = [
   { label: 'Wüstenreich', text: 'Halbinsel mit weiter Wüste im Süden, Oasensee, Gebirgskamm im Norden, alten Ruinen und Königsstraße' },
 ];
 
+function drawerBar(side, title) {
+  return `
+    <div class="drawer-bar">
+      <span class="drawer-title">${esc(title)}</span>
+      <button type="button" class="icon-btn drawer-close" data-close-drawer="${side}" aria-label="${esc(title)} schließen">
+        ${icon('x', { size: 18 })}
+      </button>
+    </div>`;
+}
+
 export function renderLeftPanel(el, state) {
-  if (state.phase === 'input') {
-    el.innerHTML = renderInputPhase(state);
-  } else if (state.phase === 'edit') {
-    el.innerHTML = renderEditPhase(state);
-  } else if (state.phase === 'style') {
-    el.innerHTML = renderStylePhase(state);
-    paintStyleThumbnails(el, state);
-  } else if (state.phase === 'filter') {
-    el.innerHTML = renderFilterPhase(state);
-  } else if (state.phase === 'export') {
-    el.innerHTML = renderExportPhase(state);
-  }
+  const body = state.phase === 'input'
+    ? renderInputPhase(state)
+    : state.phase === 'edit'
+      ? renderEditPhase(state)
+      : state.phase === 'style'
+        ? renderStylePhase(state)
+        : state.phase === 'filter'
+          ? renderFilterPhase(state)
+          : renderExportPhase(state);
+  el.innerHTML = `${drawerBar('left', 'Werkzeuge')}
+    <div class="drawer-content drawer-content-left">${body}</div>`;
+  if (state.phase === 'style') paintStyleThumbnails(el, state);
 }
 
 function renderInputPhase(state) {
@@ -49,36 +60,36 @@ function renderInputPhase(state) {
     { id: 'presets', label: 'Vorlagen' },
   ];
 
-  const tabBar = `<div class="seg-tabs">${tabs
-    .map((t) => `<button type="button" class="seg-tab ${state.inputTab === t.id ? 'active' : ''}" data-input-tab="${t.id}">${t.label}</button>`)
+  const tabBar = `<div class="seg-tabs" role="tablist" aria-label="Eingabeart">${tabs
+    .map((t) => `<button type="button" role="tab" aria-selected="${state.inputTab === t.id}" class="seg-tab ${state.inputTab === t.id ? 'active' : ''}" data-input-tab="${t.id}">${t.label}</button>`)
     .join('')}</div>`;
 
   let body = '';
   if (state.inputTab === 'text') {
     body = `
       <div class="section-card">
-        <p class="section-subtitle">Text-to-Map Prompt</p>
-        <textarea id="prompt-input" rows="4" placeholder="Beschreibe Kontinent, Gebirge, Wälder, Flüsse, Burgen...">${esc(state.textPrompt)}</textarea>
+        <p class="section-subtitle">Karte aus Beschreibung</p>
+        <textarea id="prompt-input" rows="4" placeholder="Beschreibe Kontinent, Gebirge, Wälder, Flüsse, Burgen ...">${esc(state.textPrompt)}</textarea>
         <div class="chip-list">
           ${PROMPT_CHIPS.map((c) => `<button type="button" class="chip" data-prompt-chip="${esc(c.text)}">${c.label}</button>`).join('')}
         </div>
         <div class="row-2">
           <label class="field">Seed
-            <input id="text-seed-input" type="number" value="${state.textSeed}">
+            <input id="text-seed-input" type="number" inputmode="numeric" value="${state.textSeed}">
           </label>
           <label class="field">Detailgrad (<span id="text-detail-val">${Math.round(state.textDetail * 100)}%</span>)
             <input id="text-detail-input" type="range" min="0.3" max="1" step="0.05" value="${state.textDetail}">
           </label>
         </div>
-        <button id="btn-gen-local" type="button" class="primary-btn">Lokal generieren (sofort)</button>
-        <button id="btn-gen-ai" type="button" class="secondary-btn">Mit KI generieren ${state.config.configured ? '●' : '(API-Key)'}</button>
-        <p class="helper-text">Der lokale Generator versteht Deutsch &amp; Englisch inklusive Himmelsrichtungen, Biomen, Flüssen, Burgen und Vulkanen.</p>
+        <button id="btn-gen-local" type="button" class="primary-btn">${icon('map', { size: 16 })}<span>Lokal generieren</span></button>
+        <button id="btn-gen-ai" type="button" class="secondary-btn">${icon('compass', { size: 16 })}<span>${state.config.configured ? 'Mit KI generieren' : 'Mit KI generieren · API-Key'}</span></button>
+        <p class="helper-text">Der lokale Generator versteht Deutsch und Englisch inklusive Himmelsrichtungen, Biomen, Flüssen, Burgen und Vulkanen.</p>
       </div>`;
   } else if (state.inputTab === 'image') {
     const im = state.imageInput;
     body = `
       <div class="section-card">
-        <p class="section-subtitle">Bild, Handzeichnung, Screenshot oder Atlas</p>
+        <p class="section-subtitle">Bild, Handzeichnung oder Atlas</p>
         <label class="upload-zone" id="image-upload-zone">
           <input id="image-file-input" type="file" accept="image/*" class="hidden">
           ${im.dataUrl
@@ -101,8 +112,8 @@ function renderInputPhase(state) {
           <div class="slider-meta"><span>Glättung</span><span class="val">${im.smoothing}</span></div>
           <input id="image-smooth-input" type="range" min="0" max="3" step="1" value="${im.smoothing}">
         </div>
-        <button id="btn-vectorize-local" type="button" class="primary-btn" ${im.dataUrl ? '' : 'disabled'}>Lokal vektorisieren</button>
-        <button id="btn-vectorize-ai" type="button" class="secondary-btn" ${im.dataUrl ? '' : 'disabled'}>Mit KI-Vision extrahieren</button>
+        <button id="btn-vectorize-local" type="button" class="primary-btn" ${im.dataUrl ? '' : 'disabled'}>${icon('vector-square', { size: 16 })}<span>Lokal vektorisieren</span></button>
+        <button id="btn-vectorize-ai" type="button" class="secondary-btn" ${im.dataUrl ? '' : 'disabled'}>${icon('scan', { size: 16 })}<span>Mit KI-Vision extrahieren</span></button>
         ${im.stats ? `<p class="helper-text">Letztes Ergebnis: <strong>${im.stats.polygons}</strong> Flächen, <strong>${im.stats.polylines}</strong> Linien, <strong>${im.stats.points}</strong> Punkte (${im.stats.landRatio}% Land).</p>` : ''}
       </div>`;
   } else if (state.inputTab === 'vector') {
@@ -110,12 +121,12 @@ function renderInputPhase(state) {
       <div class="section-card">
         <p class="section-subtitle">SVG oder GeoJSON importieren</p>
         <label class="upload-zone">
-          <input id="vector-file-input" type="file" accept=".svg,.json,.geojson" class="hidden">
+          <input id="vector-file-input" type="file" accept=".svg,.json,.geojson,image/svg+xml,application/json,application/geo+json" class="hidden">
           <strong>SVG / GeoJSON-Datei laden</strong>
-          <span class="helper-text">Erkennt Pfade, Polygone, Flüsse, Wälder &amp; Orte automatisch.</span>
+          <span class="helper-text">Erkennt Pfade, Polygone, Flüsse, Wälder und Orte automatisch.</span>
         </label>
         <label class="field">Oder Quelltext einfügen
-          <textarea id="vector-paste-input" rows="5" placeholder="<svg ...> oder { &quot;type&quot;: &quot;FeatureCollection&quot;, ... }"></textarea>
+          <textarea id="vector-paste-input" rows="5" placeholder="&lt;svg ...&gt; oder { &quot;type&quot;: &quot;FeatureCollection&quot;, ... }"></textarea>
         </label>
         <button id="btn-import-vector" type="button" class="primary-btn">Vektordaten importieren</button>
       </div>`;
@@ -123,9 +134,9 @@ function renderInputPhase(state) {
     const b = state.worldPicker.bbox;
     body = `
       <div class="section-card">
-        <p class="section-subtitle">Bereich auf Weltkarte wählen</p>
+        <p class="section-subtitle">Bereich auf der Weltkarte wählen</p>
         <div class="world-picker-wrap">
-          <canvas id="world-picker-canvas" width="286" height="186"></canvas>
+          <canvas id="world-picker-canvas" width="286" height="186" aria-label="Weltkarte zur Bereichsauswahl"></canvas>
         </div>
         <div class="chip-list">
           ${WORLD_PRESETS.map((wp) => `<button type="button" class="chip" data-world-preset="${wp.id}">${wp.name}</button>`).join('')}
@@ -133,7 +144,7 @@ function renderInputPhase(state) {
         <div class="helper-text mono" id="world-bbox-readout">
           ${b.south.toFixed(1)}°..${b.north.toFixed(1)}° N · ${b.west.toFixed(1)}°..${b.east.toFixed(1)}° E
         </div>
-        <button id="btn-extract-osm" type="button" class="primary-btn">Ausschnitt laden (OSM)</button>
+        <button id="btn-extract-osm" type="button" class="primary-btn">${icon('globe', { size: 16 })}<span>Ausschnitt laden (OSM)</span></button>
         <p class="helper-text">Ziehe ein Rechteck auf der Karte oder wähle eine Region. Ohne Overpass-Antwort wird eine deterministische Regionalkarte erzeugt.</p>
       </div>`;
   } else {
@@ -150,7 +161,7 @@ function renderInputPhase(state) {
   }
 
   return `
-    <div class="panel-header"><h3 class="panel-title">1 · Eingabe</h3><span class="badge">${esc(state.doc.source)}</span></div>
+    <div class="panel-header"><h3 class="panel-title">Eingabe</h3><span class="badge">${esc(state.doc.source)}</span></div>
     ${tabBar}
     ${body}`;
 }
@@ -158,8 +169,8 @@ function renderInputPhase(state) {
 function renderEditPhase(state) {
   const navTools = [
     { id: 'select', label: 'Auswahl', color: '#d4a259' },
-    { id: 'vertices', label: 'Punkte (Edit)', color: '#7dd3fc' },
-    { id: 'eraser', label: 'Radierer', color: '#d96b5c' },
+    { id: 'vertices', label: 'Punkte bearbeiten', color: '#7fb0d0' },
+    { id: 'eraser', label: 'Radierer', color: '#e07a6c' },
   ];
   const polyKinds = ['landmass', 'lake', 'forest', 'mountain_range', 'hills', 'snow', 'desert', 'marsh', 'wasteland'];
   const lineKinds = ['mountain_ridge', 'river', 'road', 'trail', 'sea_route', 'border', 'curved_label'];
@@ -182,8 +193,8 @@ function renderEditPhase(state) {
     </div>`;
 
   return `
-    <div class="panel-header"><h3 class="panel-title">2 · Map-Painter &amp; Vektoren</h3></div>
-    ${renderGroup('Navigation & Schnitt', navTools, false)}
+    <div class="panel-header"><h3 class="panel-title">Map-Painter</h3></div>
+    ${renderGroup('Navigation', navTools, false)}
     <div class="section-card">
       <p class="section-subtitle">Werkzeug-Optionen</p>
       <div class="slider-row">
@@ -219,7 +230,7 @@ function renderStylePhase(state) {
   ];
 
   return `
-    <div class="panel-header"><h3 class="panel-title">3 · Stile &amp; Labor</h3><span class="badge">${state.styles.length}</span></div>
+    <div class="panel-header"><h3 class="panel-title">Stile &amp; Labor</h3><span class="badge">${state.styles.length}</span></div>
 
     <div class="section-card">
       <p class="section-subtitle">Stil-Bibliothek</p>
@@ -227,13 +238,13 @@ function renderStylePhase(state) {
         ${state.styles.map((s) => `
           <div class="style-card-wrap">
             <button type="button" class="style-card ${state.activeStyle.id === s.id ? 'active' : ''}" data-style-id="${esc(s.id)}">
-              <canvas class="style-thumb" width="148" height="92" data-thumb-style="${esc(s.id)}"></canvas>
+              <canvas class="style-thumb" width="148" height="92" data-thumb-style="${esc(s.id)}" aria-hidden="true"></canvas>
               <div class="style-info">
                 <strong>${esc(s.shortName || s.name)}</strong>
                 <small>${s.builtin ? 'Standard-Stil' : 'Gelernter Stil'}</small>
               </div>
             </button>
-            ${s.builtin ? '' : `<button type="button" class="style-del-btn" data-delete-style="${esc(s.id)}" title="Benutzerdefinierten Stil löschen">×</button>`}
+            ${s.builtin ? '' : `<button type="button" class="style-del-btn" data-delete-style="${esc(s.id)}" title="Benutzerdefinierten Stil löschen" aria-label="${esc(s.name || s.shortName || 'Stil')} löschen">${icon('trash', { size: 14 })}</button>`}
           </div>`).join('')}
       </div>
     </div>
@@ -275,12 +286,12 @@ function renderStylePhase(state) {
     </div>
 
     <div class="section-card">
-      <p class="section-subtitle">Stil-Labor (Referenzdesign lernen)</p>
+      <p class="section-subtitle">Stil-Labor</p>
       <label class="upload-zone" id="style-upload-zone">
         <input id="style-ref-input" type="file" accept="image/*" class="hidden">
         ${lab.dataUrl
           ? `<img class="preview-thumb" src="${lab.dataUrl}" alt="Referenzkarte"><small>${esc(lab.name)}</small>`
-          : `<strong>Referenz-Karte hochladen</strong><span class="helper-text">Lerne Farben, Berge, Wälder, Flüsse &amp; Rahmen</span>`}
+          : `<strong>Referenz-Karte hochladen</strong><span class="helper-text">Lernt Farben, Berge, Wälder, Flüsse und Rahmen</span>`}
       </label>
       <button id="btn-analyze-local" type="button" class="primary-btn" ${lab.dataUrl ? '' : 'disabled'}>Lokal analysieren</button>
       <button id="btn-analyze-ai" type="button" class="secondary-btn" ${lab.dataUrl ? '' : 'disabled'}>Mit KI-Vision analysieren</button>
@@ -290,7 +301,7 @@ function renderStylePhase(state) {
           <button id="btn-save-learned" type="button" class="secondary-btn">Speichern</button>
         </div>
         <p class="helper-text">${esc(lab.analyzedStyle.referenceNote || '')}</p>` : ''}
-      <div style="display:flex;flex-direction:column;gap:4px;">
+      <div class="analysis-list">
         ${analysisLabels.filter(([k]) => analysis[k]).map(([k, lbl], i) => `
           <details class="analysis-item" ${i < 2 ? 'open' : ''}>
             <summary>${lbl}</summary>
@@ -316,7 +327,7 @@ function renderFilterPhase(state) {
   ];
 
   return `
-    <div class="panel-header"><h3 class="panel-title">4 · Filter &amp; Finish</h3></div>
+    <div class="panel-header"><h3 class="panel-title">Filter &amp; Finish</h3></div>
     <div class="section-card">
       <p class="section-subtitle">Vorlagen</p>
       <div class="filter-grid">
@@ -343,38 +354,45 @@ function renderFilterPhase(state) {
         <span>Vorher / Nachher Vergleich</span>
         <input id="filter-compare-checkbox" type="checkbox" ${state.compareActive ? 'checked' : ''}>
       </label>
-      <p class="helper-text">Im Vergleichsmodus kannst du die gelbe Trennlinie direkt auf der Karte verschieben.</p>
+      <p class="helper-text">Im Vergleichsmodus lässt sich die Trennlinie direkt auf der Karte verschieben.</p>
     </div>`;
 }
 
 function renderExportPhase(state) {
+  const aspects = [
+    ['1200x720', '16:9 Breitbild'],
+    ['1120x840', '4:3 Klassisch'],
+    ['900x900', '1:1 Quadrat'],
+    ['780x1080', 'Hochformat'],
+  ];
+  const scales = [
+    [1, 'HD 1×'],
+    [2, 'Retina 2×'],
+    [3, 'Print 3×'],
+  ];
+
   return `
-    <div class="panel-header"><h3 class="panel-title">5 · Export &amp; Projekte</h3></div>
+    <div class="panel-header"><h3 class="panel-title">Export &amp; Projekte</h3></div>
     <div class="section-card">
       <p class="section-subtitle">Seitenverhältnis</p>
       <div class="row-2">
-        ${[
-          ['1200x720', '16:9 Breitbild'],
-          ['1120x840', '4:3 Klassisch'],
-          ['900x900', '1:1 Quadrat'],
-          ['780x1080', 'Hochformat'],
-        ].map(([dim, label]) => {
+        ${aspects.map(([dim, label]) => {
           const active = `${state.doc.width}x${state.doc.height}` === dim;
-          return `<button type="button" class="secondary-btn ${active ? 'active' : ''}" style="${active ? 'border-color:var(--accent);color:var(--accent-hover)' : ''}" data-aspect="${dim}">${label}</button>`;
+          return `<button type="button" class="secondary-btn ${active ? 'active' : ''}" aria-pressed="${active}" data-aspect="${dim}">${label}</button>`;
         }).join('')}
       </div>
     </div>
     <div class="section-card">
       <p class="section-subtitle">Auflösung (PNG)</p>
       <div class="row-3">
-        ${[1, 2, 3].map((sc) => `
-          <button type="button" class="secondary-btn ${state.exportScale === sc ? 'active' : ''}" style="${state.exportScale === sc ? 'border-color:var(--accent);color:var(--accent-hover)' : ''}" data-export-scale="${sc}">
-            ${sc === 1 ? 'HD 1×' : sc === 2 ? 'Retina 2×' : 'Print 3×'}
+        ${scales.map(([sc, label]) => `
+          <button type="button" class="secondary-btn ${state.exportScale === sc ? 'active' : ''}" aria-pressed="${state.exportScale === sc}" data-export-scale="${sc}">
+            ${label}
           </button>`).join('')}
       </div>
       <p class="helper-text mono">${state.doc.width * state.exportScale} × ${state.doc.height * state.exportScale} px</p>
-      <button id="btn-export-png" type="button" class="primary-btn">PNG herunterladen</button>
-      <button id="btn-export-svg" type="button" class="secondary-btn">Ebenen-SVG herunterladen</button>
+      <button id="btn-export-png" type="button" class="primary-btn">${icon('download', { size: 16 })}<span>PNG herunterladen</span></button>
+      <button id="btn-export-svg" type="button" class="secondary-btn">${icon('layers', { size: 16 })}<span>Ebenen-SVG herunterladen</span></button>
       <div class="row-2">
         <button id="btn-export-json" type="button" class="secondary-btn">JSON</button>
         <button id="btn-export-geojson" type="button" class="secondary-btn">GeoJSON</button>
@@ -384,9 +402,9 @@ function renderExportPhase(state) {
     <div class="section-card">
       <div class="panel-header">
         <p class="section-subtitle">Gespeicherte Projekte</p>
-        <button id="btn-refresh-projects" type="button" class="chip">Aktualisieren</button>
+        <button id="btn-refresh-projects" type="button" class="chip">${icon('refresh', { size: 13 })}<span>Aktualisieren</span></button>
       </div>
-      <button id="btn-save-as-project" type="button" class="secondary-btn">Aktuelle Karte speichern</button>
+      <button id="btn-save-as-project" type="button" class="secondary-btn">${icon('save', { size: 16 })}<span>Aktuelle Karte speichern</span></button>
       <div class="preset-list">
         ${state.projects.length === 0
           ? `<p class="helper-text">Noch keine gespeicherten Projekte.</p>`
@@ -398,7 +416,7 @@ function renderExportPhase(state) {
               </div>
               <div class="project-row-actions">
                 <button type="button" class="chip" data-load-project="${esc(pr.id)}">Laden</button>
-                <button type="button" class="chip" style="color:var(--danger)" data-del-project="${esc(pr.id)}">×</button>
+                <button type="button" class="icon-btn danger-icon" data-del-project="${esc(pr.id)}" title="Projekt löschen" aria-label="Projekt ${esc(pr.title)} löschen">${icon('trash', { size: 14 })}</button>
               </div>
             </div>`).join('')}
       </div>
@@ -471,30 +489,43 @@ export function renderRightPanel(el, state) {
             <input id="insp-fontsize" type="range" min="10" max="34" step="1" value="${item.fontSize || 16}">
           </div>` : ''}
         <div class="row-2">
-          <button id="insp-duplicate" type="button" class="secondary-btn">Duplizieren</button>
-          <button id="insp-delete" type="button" class="danger-btn">Löschen</button>
+          <button id="insp-duplicate" type="button" class="secondary-btn">${icon('copy', { size: 15 })}<span>Duplizieren</span></button>
+          <button id="insp-delete" type="button" class="danger-btn">${icon('trash', { size: 15 })}<span>Löschen</span></button>
         </div>
       </div>`;
   } else {
     inspectorHtml = `
       <div class="section-card">
         <p class="section-subtitle">Karten-Statistik</p>
-        <div class="row-3">
-          <div><div class="mono" style="font-size:15px;color:var(--accent)">${state.doc.polygons.length}</div><small class="helper-text">Flächen</small></div>
-          <div><div class="mono" style="font-size:15px;color:var(--accent)">${state.doc.polylines.length}</div><small class="helper-text">Linien</small></div>
-          <div><div class="mono" style="font-size:15px;color:var(--accent)">${state.doc.points.length}</div><small class="helper-text">Punkte</small></div>
+        <div class="row-3 stat-grid">
+          <div class="stat-cell"><span class="stat-value">${state.doc.polygons.length}</span><small class="helper-text">Flächen</small></div>
+          <div class="stat-cell"><span class="stat-value">${state.doc.polylines.length}</span><small class="helper-text">Linien</small></div>
+          <div class="stat-cell"><span class="stat-value">${state.doc.points.length}</span><small class="helper-text">Punkte</small></div>
         </div>
-        <div class="row-2" style="margin-top:4px;">
-          <button id="btn-reroll-seed" type="button" class="secondary-btn">Seed neu würfeln</button>
-          <button id="btn-deselect-hint" type="button" class="secondary-btn" data-jump-edit="true">Bearbeiten</button>
+        <div class="row-2">
+          <button id="btn-reroll-seed" type="button" class="secondary-btn">${icon('refresh', { size: 15 })}<span>Seed neu</span></button>
+          <button id="btn-deselect-hint" type="button" class="secondary-btn" data-jump-edit="true">${icon('pencil', { size: 15 })}<span>Bearbeiten</span></button>
         </div>
-        <p class="helper-text">Klicke ein Element auf der Karte an, um Name, Größe oder Stil-Eigenschaften anzupassen.</p>
+        <p class="helper-text">Klicke ein Element auf der Karte an, um Name, Größe oder Stileigenschaften anzupassen.</p>
       </div>`;
   }
 
-  el.innerHTML = `
+  const body = `
     <div class="panel-header"><h3 class="panel-title">Ebenen</h3><span class="badge">${state.doc.width}×${state.doc.height}</span></div>
-    <div style="display:flex;flex-direction:column;gap:4px;">
+    <div class="section-card view-card">
+      <p class="section-subtitle">Ansicht &amp; KI</p>
+      <div class="view-actions">
+        <button id="btn-xray" class="panel-toggle ${state.showVectorOverlay ? 'active' : ''}" type="button" aria-pressed="${state.showVectorOverlay}" title="Vektor-Röntgen umschalten (V)">
+          <span class="panel-toggle-main">${icon('vector-square', { size: 16 })}<span>Vektoren anzeigen</span></span>
+          <span class="badge">V</span>
+        </button>
+        <button id="btn-settings" class="panel-toggle" type="button" title="API-Key &amp; KI-Einstellungen">
+          <span class="panel-toggle-main"><span id="ai-status-dot" class="status-dot offline"></span><span id="ai-status-label">API &amp; KI</span></span>
+          ${icon('sliders', { size: 16 })}
+        </button>
+      </div>
+    </div>
+    <div class="layer-list">
       ${LAYER_GROUPS.map((g) => `
         <div class="layer-row">
           <label>
@@ -504,8 +535,11 @@ export function renderRightPanel(el, state) {
           <span class="layer-count">${counts[g.id] || 0}</span>
         </div>`).join('')}
     </div>
-    <div class="panel-header" style="margin-top:4px;"><h3 class="panel-title">Inspektor</h3></div>
+    <div class="panel-header section-gap"><h3 class="panel-title">Inspektor</h3></div>
     ${inspectorHtml}`;
+
+  el.innerHTML = `${drawerBar('right', 'Ebenen & Inspektor')}
+    <div class="drawer-content drawer-content-right">${body}</div>`;
 }
 
 function toHexSafe(color) {

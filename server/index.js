@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { APP_VERSION } from '../shared/version.js';
 import { analyzeStyleWithAI, extractMapFromImageWithAI, generateMapWithAI, testAIConnection } from './aiGateway.js';
 import { extractOsmBbox } from './overpassProxy.js';
 import {
@@ -47,6 +48,8 @@ const MIME = {
   '.webp': 'image/webp',
   '.woff2': 'font/woff2',
   '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 function sendJson(res, status, data) {
@@ -108,7 +111,7 @@ async function handleApi(req, res, url) {
 
   if (m === 'GET' && p === '/api/health') {
     const cfg = await getPublicConfig();
-    return sendJson(res, 200, { ok: true, service: 'mapbuilder', version: '1.0.0', aiConfigured: cfg.configured });
+    return sendJson(res, 200, { ok: true, service: 'mapbuilder', version: APP_VERSION, aiConfigured: cfg.configured });
   }
 
   // Projects CRUD

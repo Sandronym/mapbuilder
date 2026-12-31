@@ -2,9 +2,11 @@ package dev.sandronym.mapbuilder;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
@@ -19,16 +21,24 @@ import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -39,6 +49,12 @@ import java.util.concurrent.Executors;
  */
 public final class LocalMapServer {
     private static final String PREFS_NAME = "mapbuilder_ai_config";
+    private static final int MAX_BODY_BYTES = 18 * 1024 * 1024;
+    private static final int MAX_LINE_BYTES = 8192;
+    private static final int MAX_HEADERS = 100;
+    private static final int MAX_NOTE_LENGTH = 4000;
+    private static final int MAX_ATTACHMENTS = 6;
+
     private final Context context;
     private final AssetManager assets;
     private final File projectsDir;
@@ -46,7 +62,9 @@ public final class LocalMapServer {
     private final File hausmeisterDir;
     private final File hausmeisterFile;
     private final Object hausmeisterLock = new Object();
-    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final ExecutorService pool = Executors.newFixedThreadPool(6);
+    private final Set<Socket> clientSockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final String token = UUID.randomUUID().toString();
     private ServerSocket serverSocket;
     private volatile boolean running;
     private int port;
@@ -63,6 +81,10 @@ public final class LocalMapServer {
         this.hausmeisterDir.mkdirs();
     }
 
+    public String getToken() {
+        return token;
+    }
+
     public int start() throws IOException {
         serverSocket = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
         port = serverSocket.getLocalPort();
@@ -71,7 +93,17 @@ public final class LocalMapServer {
             while (running) {
                 try {
                     final Socket client = serverSocket.accept();
-                    pool.execute(() -> handleClient(client));
+                    if (!running) {
+                        try { client.close(); } catch (IOException ignored) {}
+                        break;
+                    }
+                    clientSockets.add(client);
+                    try {
+                        pool.execute(() -> handleClient(client));
+                    } catch (Exception rejected) {
+                        clientSockets.remove(client);
+                        try { client.close(); } catch (IOException ignored) {}
+                    }
                 } catch (IOException ignored) {
                     if (!running) break;
                 }
@@ -90,27 +122,59 @@ public final class LocalMapServer {
             if (serverSocket != null) serverSocket.close();
         } catch (IOException ignored) {
         }
+        List<Socket> open = new ArrayList<>(clientSockets);
+        clientSockets.clear();
+        for (Socket s : open) {
+            try { s.close(); } catch (IOException ignored) {}
+        }
         pool.shutdownNow();
     }
 
     private void handleClient(Socket socket) {
-        try (Socket s = socket) {
+        try (Socket s = socket;
+             BufferedInputStream in = new BufferedInputStream(s.getInputStream());
+             OutputStream out = s.getOutputStream()) {
             s.setSoTimeout(30000);
-            BufferedInputStream in = new BufferedInputStream(s.getInputStream());
-            OutputStream out = s.getOutputStream();
 
-            String requestLine = readLine(in);
+            String requestLine;
+            try {
+                requestLine = readLine(in, MAX_LINE_BYTES);
+            } catch (IOException tooLong) {
+                sendJson(out, 431, errorJson("Anfragezeile zu lang."));
+                return;
+            }
             if (requestLine == null || requestLine.isEmpty()) return;
             String[] parts = requestLine.split(" ");
-            if (parts.length < 2) return;
+            if (parts.length < 2) {
+                sendJson(out, 400, errorJson("Ungültige Anfrage."));
+                return;
+            }
             String method = parts[0].toUpperCase(Locale.US);
             String rawTarget = parts[1];
             int qIdx = rawTarget.indexOf('?');
-            String path = URLDecoder.decode(qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget, "UTF-8");
+            String path;
+            try {
+                path = URLDecoder.decode(qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget, "UTF-8");
+            } catch (IllegalArgumentException badPath) {
+                sendJson(out, 400, errorJson("Ungültiger Pfad."));
+                return;
+            }
 
             Map<String, String> headers = new HashMap<>();
-            String line;
-            while ((line = readLine(in)) != null && !line.isEmpty()) {
+            int headerCount = 0;
+            while (true) {
+                String line;
+                try {
+                    line = readLine(in, MAX_LINE_BYTES);
+                } catch (IOException tooLongHeader) {
+                    sendJson(out, 431, errorJson("Header-Zeile zu lang."));
+                    return;
+                }
+                if (line == null || line.isEmpty()) break;
+                if (++headerCount > MAX_HEADERS) {
+                    sendJson(out, 431, errorJson("Zu viele Header."));
+                    return;
+                }
                 int colon = line.indexOf(':');
                 if (colon > 0) {
                     headers.put(line.substring(0, colon).trim().toLowerCase(Locale.US), line.substring(colon + 1).trim());
@@ -120,23 +184,67 @@ public final class LocalMapServer {
             byte[] body = new byte[0];
             String clStr = headers.get("content-length");
             if (clStr != null) {
-                int len = Integer.parseInt(clStr);
-                if (len > 18 * 1024 * 1024) {
-                    sendJson(out, 413, "{\"error\":\"Anfrage zu groß.\"}");
+                int len;
+                try {
+                    len = Integer.parseInt(clStr.trim());
+                } catch (NumberFormatException nfe) {
+                    sendJson(out, 400, errorJson("Ungültige Content-Length."));
+                    return;
+                }
+                if (len < 0) {
+                    sendJson(out, 400, errorJson("Ungültige Content-Length."));
+                    return;
+                }
+                if (len > MAX_BODY_BYTES) {
+                    sendJson(out, 413, errorJson("Anfrage zu groß."));
                     return;
                 }
                 if (len > 0) {
-                    body = readExact(in, len);
+                    try {
+                        body = readExact(in, len);
+                    } catch (IOException incomplete) {
+                        sendJson(out, 400, errorJson("Unvollständige Anfrage."));
+                        return;
+                    }
                 }
             }
 
             if (path.startsWith("/api/")) {
+                if (!isApiAuthorized(headers)) {
+                    sendJson(out, 403, errorJson("Zugriff verweigert."));
+                    return;
+                }
                 handleApi(method, path, new String(body, StandardCharsets.UTF_8), out);
             } else {
                 serveAsset(path, out);
             }
         } catch (Exception e) {
             // Connection closed or malformed request
+        } finally {
+            clientSockets.remove(socket);
+            try { socket.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private boolean isApiAuthorized(Map<String, String> headers) {
+        String provided = headers.get("x-mapbuilder-token");
+        if (provided == null || !token.equals(provided.trim())) return false;
+        String origin = headers.get("origin");
+        if (origin != null && !origin.isEmpty() && !isLocalOrigin(origin)) return false;
+        String referer = headers.get("referer");
+        if (referer != null && !referer.isEmpty() && !isLocalOrigin(referer)) return false;
+        return true;
+    }
+
+    private static boolean isLocalOrigin(String value) {
+        try {
+            URI uri = new URI(value);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!"http".equalsIgnoreCase(scheme) || host == null) return false;
+            return "127.0.0.1".equals(host) || "localhost".equals(host);
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -158,7 +266,8 @@ public final class LocalMapServer {
 
         try (InputStream is = assets.open(assetPath)) {
             byte[] data = readAllBytes(is);
-            sendBytes(out, 200, mimeFor(assetPath), data, "public, max-age=60");
+            String cache = assetPath.endsWith(".html") ? "no-cache" : "public, max-age=60";
+            sendBytes(out, 200, mimeFor(assetPath), data, cache);
         } catch (IOException notFound) {
             sendText(out, 404, "Not Found: " + path);
         }
@@ -171,7 +280,8 @@ public final class LocalMapServer {
                 JSONObject res = new JSONObject();
                 res.put("ok", true);
                 res.put("service", "mapbuilder-android");
-                res.put("version", "1.0.0");
+                res.put("version", appVersion());
+                res.put("versionCode", appVersionCode());
                 res.put("aiConfigured", cfg.optBoolean("configured", false));
                 sendJson(out, 200, res.toString());
                 return;
@@ -184,7 +294,7 @@ public final class LocalMapServer {
                 if (files != null) {
                     for (File f : files) {
                         try {
-                            JSONObject raw = new JSONObject(readFileString(f));
+                            JSONObject raw = readJsonObjectFile(f);
                             JSONObject item = new JSONObject();
                             item.put("id", raw.optString("id"));
                             item.put("title", raw.optString("title", "Unbenannt"));
@@ -210,37 +320,59 @@ public final class LocalMapServer {
             }
 
             if ("POST".equals(method) && "/api/projects".equals(path)) {
-                JSONObject payload = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
-                JSONObject doc = payload.has("document") ? payload.getJSONObject("document") : payload;
-                String slug = safeSlug(doc.optString("id", ""));
-                if (slug.isEmpty()) slug = "map-" + Long.toString(System.currentTimeMillis(), 36);
-                doc.put("id", slug);
+                JSONObject payload = parseJsonBody(bodyStr);
+                JSONObject doc = payload.has("document") ? payload.optJSONObject("document") : payload;
+                if (doc == null) {
+                    sendJson(out, 400, errorJson("Dokument fehlt."));
+                    return;
+                }
                 doc.put("updatedAt", isoNow());
-                writeFileString(new File(projectsDir, slug + ".json"), doc.toString(2));
+                JSONObject clean = sanitizeMapDocument(doc);
+                String slug = safeSlug(clean.optString("id", ""));
+                if (slug.isEmpty()) slug = "map-" + Long.toString(System.currentTimeMillis(), 36);
+                clean.put("id", slug);
+                writeFileString(new File(projectsDir, slug + ".json"), clean.toString(2));
                 JSONObject res = new JSONObject();
-                res.put("project", doc);
+                res.put("project", clean);
                 sendJson(out, 201, res.toString());
                 return;
             }
 
             if (path.startsWith("/api/projects/")) {
-                String slug = safeSlug(path.substring("/api/projects/".length()));
+                String rawSlug = path.substring("/api/projects/".length());
+                if (rawSlug.isEmpty() || rawSlug.contains("/")) {
+                    sendJson(out, 400, errorJson("Ungültige Projekt-ID."));
+                    return;
+                }
+                String slug = safeSlug(rawSlug);
+                if (slug.isEmpty()) {
+                    sendJson(out, 400, errorJson("Ungültige Projekt-ID."));
+                    return;
+                }
                 File target = new File(projectsDir, slug + ".json");
                 if ("GET".equals(method)) {
                     if (!target.exists()) {
-                        sendJson(out, 404, "{\"error\":\"Projekt nicht gefunden.\"}");
+                        sendJson(out, 404, errorJson("Projekt nicht gefunden."));
                         return;
                     }
-                    JSONObject res = new JSONObject();
-                    res.put("project", new JSONObject(readFileString(target)));
-                    sendJson(out, 200, res.toString());
+                    try {
+                        JSONObject clean = sanitizeMapDocument(readJsonObjectFile(target));
+                        JSONObject res = new JSONObject();
+                        res.put("project", clean);
+                        sendJson(out, 200, res.toString());
+                    } catch (Exception corrupt) {
+                        sendJson(out, 404, errorJson("Projekt nicht gefunden."));
+                    }
                     return;
                 }
                 if ("DELETE".equals(method)) {
                     boolean ok = target.exists() && target.delete();
-                    sendJson(out, ok ? 200 : 404, ok ? "{\"ok\":true}" : "{\"error\":\"Projekt nicht gefunden.\"}");
+                    if (ok) sendJson(out, 200, "{\"ok\":true}");
+                    else sendJson(out, 404, errorJson("Projekt nicht gefunden."));
                     return;
                 }
+                sendJson(out, 405, errorJson("Methode nicht erlaubt."));
+                return;
             }
 
             // Custom Styles CRUD
@@ -250,7 +382,8 @@ public final class LocalMapServer {
                 if (files != null) {
                     for (File f : files) {
                         try {
-                            list.put(new JSONObject(readFileString(f)));
+                            JSONObject raw = readJsonObjectFile(f);
+                            list.put(sanitizeStyleSpec(raw, raw.optString("id", "style")));
                         } catch (Exception ignored) {
                         }
                     }
@@ -262,24 +395,39 @@ public final class LocalMapServer {
             }
 
             if ("POST".equals(method) && "/api/styles".equals(path)) {
-                JSONObject payload = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
-                JSONObject st = payload.has("style") ? payload.getJSONObject("style") : payload;
-                String slug = safeSlug(st.optString("id", ""));
+                JSONObject payload = parseJsonBody(bodyStr);
+                JSONObject st = payload.has("style") ? payload.optJSONObject("style") : payload;
+                if (st == null) {
+                    sendJson(out, 400, errorJson("Stil fehlt."));
+                    return;
+                }
+                JSONObject clean = sanitizeStyleSpec(st, st.optString("id", ""));
+                String slug = safeSlug(clean.optString("id", ""));
                 if (slug.isEmpty()) slug = "style-" + Long.toString(System.currentTimeMillis(), 36);
-                st.put("id", slug);
-                st.put("builtin", false);
-                writeFileString(new File(stylesDir, slug + ".json"), st.toString(2));
+                clean.put("id", slug);
+                clean.put("builtin", false);
+                writeFileString(new File(stylesDir, slug + ".json"), clean.toString(2));
                 JSONObject res = new JSONObject();
-                res.put("style", st);
+                res.put("style", clean);
                 sendJson(out, 201, res.toString());
                 return;
             }
 
             if ("DELETE".equals(method) && path.startsWith("/api/styles/")) {
-                String slug = safeSlug(path.substring("/api/styles/".length()));
+                String rawSlug = path.substring("/api/styles/".length());
+                if (rawSlug.isEmpty() || rawSlug.contains("/")) {
+                    sendJson(out, 400, errorJson("Ungültige Stil-ID."));
+                    return;
+                }
+                String slug = safeSlug(rawSlug);
+                if (slug.isEmpty()) {
+                    sendJson(out, 400, errorJson("Ungültige Stil-ID."));
+                    return;
+                }
                 File target = new File(stylesDir, slug + ".json");
                 boolean ok = target.exists() && target.delete();
-                sendJson(out, ok ? 200 : 400, ok ? "{\"ok\":true}" : "{\"error\":\"Stil konnte nicht gelöscht werden.\"}");
+                if (ok) sendJson(out, 200, "{\"ok\":true}");
+                else sendJson(out, 404, errorJson("Stil konnte nicht gelöscht werden."));
                 return;
             }
 
@@ -290,7 +438,7 @@ public final class LocalMapServer {
             }
 
             if ("POST".equals(method) && "/api/config".equals(path)) {
-                JSONObject patch = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                JSONObject patch = parseJsonBody(bodyStr);
                 saveConfig(patch);
                 sendJson(out, 200, getPublicConfig().toString());
                 return;
@@ -298,7 +446,7 @@ public final class LocalMapServer {
 
             // AI Gateways
             if ("POST".equals(method) && "/api/ai/test".equals(path)) {
-                JSONObject patch = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                JSONObject patch = parseJsonBody(bodyStr);
                 JSONObject cfg = mergeWithStoredConfig(patch);
                 String reply = callLlm(cfg, "Antworte ausschließlich mit {\"ok\":true}.", "Ping", null, false);
                 JSONObject parsed = extractJson(reply);
@@ -311,15 +459,15 @@ public final class LocalMapServer {
             }
 
             if ("POST".equals(method) && "/api/ai/text-to-map".equals(path)) {
-                JSONObject reqJson = new JSONObject(bodyStr);
+                JSONObject reqJson = parseJsonBody(bodyStr);
                 String prompt = reqJson.optString("prompt", "").trim();
                 if (prompt.isEmpty()) {
-                    sendJson(out, 400, "{\"error\":\"Prompt fehlt.\"}");
+                    sendJson(out, 400, errorJson("Prompt fehlt."));
                     return;
                 }
                 JSONObject cfg = mergeWithStoredConfig(null);
                 String sys = "Du bist ein Meister-Kartograph. Erstelle ein valides JSON-Objekt im Format MapDocument v1 mit width: 1200, height: 720, polygons, polylines, points, labels, ornaments. Alle Koordinaten innerhalb [40..1160]x[40..680]. Gib ausschließlich JSON zurück.";
-                JSONObject doc = extractJson(callLlm(cfg, sys, "Karte erstellen: " + prompt, null, false));
+                JSONObject doc = sanitizeMapDocument(extractJson(callLlm(cfg, sys, "Karte erstellen: " + prompt, null, false)));
                 doc.put("source", "text_ai");
                 JSONObject res = new JSONObject();
                 res.put("document", doc);
@@ -328,12 +476,16 @@ public final class LocalMapServer {
             }
 
             if ("POST".equals(method) && "/api/ai/image-to-map".equals(path)) {
-                JSONObject reqJson = new JSONObject(bodyStr);
+                JSONObject reqJson = parseJsonBody(bodyStr);
                 String img = reqJson.optString("imageDataUrl", "");
                 String mode = reqJson.optString("mode", "atlas_photo");
+                if (img.isEmpty()) {
+                    sendJson(out, 400, errorJson("Bild fehlt."));
+                    return;
+                }
                 JSONObject cfg = mergeWithStoredConfig(null);
                 String sys = "Analysiere dieses Kartenbild (Modus: " + mode + ") und extrahiere Landmassen, Seen, Wälder, Gebirgskämme, Flüsse, Straßen, Städte, Burgen, Gipfel und Beschriftungen als MapDocument v1 JSON (width:1200,height:720). Gib ausschließlich JSON zurück.";
-                JSONObject doc = extractJson(callLlm(cfg, sys, "Extrahiere alle geographischen Vektorelemente.", img, true));
+                JSONObject doc = sanitizeMapDocument(extractJson(callLlm(cfg, sys, "Extrahiere alle geographischen Vektorelemente.", img, true)));
                 doc.put("source", "image_ai");
                 JSONObject res = new JSONObject();
                 res.put("document", doc);
@@ -342,12 +494,17 @@ public final class LocalMapServer {
             }
 
             if ("POST".equals(method) && "/api/ai/analyze-style".equals(path)) {
-                JSONObject reqJson = new JSONObject(bodyStr);
+                JSONObject reqJson = parseJsonBody(bodyStr);
                 String img = reqJson.optString("imageDataUrl", "");
+                if (img.isEmpty()) {
+                    sendJson(out, 400, errorJson("Bild fehlt."));
+                    return;
+                }
                 JSONObject cfg = mergeWithStoredConfig(null);
                 String sys = "Du bist ein Kartographie-Stilanalyst. Analysiere das Referenzkarten-Design und gib ausschließlich ein StyleSpec v1 JSON mit name, description, palette, texture, coastline, mountains, forests, ornaments und deutscher analysis (berge, fluesse, waelder, meere, seen, staedte, burgen, vegetation, schnee, typografie, rahmen) zurück.";
-                JSONObject st = extractJson(callLlm(cfg, sys, "Analysiere den Stil dieser Referenzkarte als StyleSpec JSON.", img, true));
-                st.put("id", "ai-style-" + Long.toString(System.currentTimeMillis(), 36));
+                String styleId = "ai-style-" + Long.toString(System.currentTimeMillis(), 36);
+                JSONObject st = sanitizeStyleSpec(extractJson(callLlm(cfg, sys, "Analysiere den Stil dieser Referenzkarte als StyleSpec JSON.", img, true)), styleId);
+                st.put("id", styleId);
                 st.put("builtin", false);
                 st.put("referenceNote", "Analysiert via KI-Vision (" + cfg.optString("provider") + ").");
                 JSONObject res = new JSONObject();
@@ -358,7 +515,7 @@ public final class LocalMapServer {
 
             // OSM Overpass extractor
             if ("POST".equals(method) && "/api/osm/extract".equals(path)) {
-                JSONObject bbox = new JSONObject(bodyStr);
+                JSONObject bbox = parseJsonBody(bodyStr);
                 sendJson(out, 200, handleOsmExtract(bbox).toString());
                 return;
             }
@@ -369,15 +526,18 @@ public final class LocalMapServer {
                 return;
             }
 
-            sendJson(out, 404, "{\"error\":\"Unbekannter API-Endpunkt.\"}");
+            sendJson(out, 404, errorJson("Unbekannter API-Endpunkt."));
+        } catch (JSONException jsonError) {
+            sendJson(out, 400, errorJson("Ungültiges JSON."));
         } catch (Exception e) {
-            JSONObject err = new JSONObject();
-            try {
-                err.put("error", e.getMessage() != null ? e.getMessage() : "Serverfehler");
-            } catch (Exception ignored) {
-            }
-            sendJson(out, 500, err.toString());
+            String msg = e.getMessage();
+            if (msg == null || msg.trim().isEmpty()) msg = "Serverfehler";
+            sendJson(out, 500, errorJson(msg.length() > 300 ? msg.substring(0, 300) : msg));
         }
+    }
+
+    private static JSONObject parseJsonBody(String bodyStr) throws JSONException {
+        return new JSONObject(bodyStr == null || bodyStr.trim().isEmpty() ? "{}" : bodyStr);
     }
 
     private void handleHausmeisterApi(String method, String path, String bodyStr, OutputStream out) throws Exception {
@@ -388,23 +548,23 @@ public final class LocalMapServer {
                 return;
             }
             if ("POST".equals(method) && "/api/hausmeister/entries".equals(path)) {
-                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
-                String text = body.optString("text", "").trim();
+                JSONObject body = parseJsonBody(bodyStr);
+                String text = limitStr(body.optString("text", "").trim(), MAX_NOTE_LENGTH);
                 JSONArray rawAtts = body.optJSONArray("attachments");
                 JSONArray cleanAtts = new JSONArray();
                 if (rawAtts != null) {
-                    for (int i = 0; i < Math.min(rawAtts.length(), 6); i++) {
+                    for (int i = 0; i < Math.min(rawAtts.length(), MAX_ATTACHMENTS); i++) {
                         JSONObject a = rawAtts.optJSONObject(i);
-                        if (a != null && a.optString("dataUrl", "").startsWith("data:")) {
+                        if (a != null && a.optString("dataUrl", "").startsWith("data:image/")) {
                             cleanAtts.put(new JSONObject()
-                                    .put("name", a.optString("name", "screenshot.png"))
-                                    .put("mimeType", a.optString("mimeType", "image/png"))
+                                    .put("name", limitStr(a.optString("name", "screenshot.png"), 120))
+                                    .put("mimeType", limitStr(a.optString("mimeType", "image/png"), 60))
                                     .put("dataUrl", a.optString("dataUrl")));
                         }
                     }
                 }
                 if (text.isEmpty() && cleanAtts.length() == 0) {
-                    sendJson(out, 400, "{\"error\":\"Notiz oder Screenshot erforderlich.\"}");
+                    sendJson(out, 400, errorJson("Notiz oder Screenshot erforderlich."));
                     return;
                 }
                 JSONArray entries = store.getJSONArray("entries");
@@ -415,7 +575,7 @@ public final class LocalMapServer {
                 JSONObject entry = new JSONObject()
                         .put("id", maxId + 1)
                         .put("created_at", System.currentTimeMillis())
-                        .put("screen", body.optString("screen", "App").trim())
+                        .put("screen", limitStr(body.optString("screen", "App").trim(), 120))
                         .put("text", text.isEmpty() ? "(Screenshot angehängt)" : text)
                         .put("attachments", cleanAtts);
                 entries.put(entry);
@@ -424,13 +584,24 @@ public final class LocalMapServer {
                 return;
             }
             if (path.startsWith("/api/hausmeister/entries/")) {
-                long targetId = Long.parseLong(path.substring("/api/hausmeister/entries/".length()));
+                String rawId = path.substring("/api/hausmeister/entries/".length());
+                long targetId;
+                try {
+                    targetId = Long.parseLong(rawId.trim());
+                } catch (NumberFormatException nfe) {
+                    sendJson(out, 400, errorJson("Ungültige Notiz-ID."));
+                    return;
+                }
+                if (targetId <= 0) {
+                    sendJson(out, 400, errorJson("Ungültige Notiz-ID."));
+                    return;
+                }
                 JSONArray entries = store.getJSONArray("entries");
                 if ("PUT".equals(method)) {
-                    JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
-                    String text = body.optString("text", "").trim();
+                    JSONObject body = parseJsonBody(bodyStr);
+                    String text = limitStr(body.optString("text", "").trim(), MAX_NOTE_LENGTH);
                     if (text.isEmpty()) {
-                        sendJson(out, 400, "{\"error\":\"Text darf nicht leer sein.\"}");
+                        sendJson(out, 400, errorJson("Text darf nicht leer sein."));
                         return;
                     }
                     JSONObject edited = null;
@@ -443,7 +614,7 @@ public final class LocalMapServer {
                         }
                     }
                     if (edited == null) {
-                        sendJson(out, 404, "{\"error\":\"Notiz nicht gefunden.\"}");
+                        sendJson(out, 404, errorJson("Notiz nicht gefunden."));
                         return;
                     }
                     writeHausmeisterStore(store);
@@ -459,7 +630,7 @@ public final class LocalMapServer {
                         else next.put(e);
                     }
                     if (!found) {
-                        sendJson(out, 404, "{\"error\":\"Notiz nicht gefunden.\"}");
+                        sendJson(out, 404, errorJson("Notiz nicht gefunden."));
                         return;
                     }
                     store.put("entries", next);
@@ -467,9 +638,11 @@ public final class LocalMapServer {
                     sendJson(out, 200, new JSONObject().put("ok", true).put("state", store).toString());
                     return;
                 }
+                sendJson(out, 405, errorJson("Methode nicht erlaubt."));
+                return;
             }
             if ("POST".equals(method) && "/api/hausmeister/troubles".equals(path)) {
-                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                JSONObject body = parseJsonBody(bodyStr);
                 JSONArray troubles = store.getJSONArray("troubles");
                 long maxId = 0;
                 for (int i = 0; i < troubles.length(); i++) {
@@ -478,11 +651,11 @@ public final class LocalMapServer {
                 JSONObject t = new JSONObject()
                         .put("id", maxId + 1)
                         .put("created_at", System.currentTimeMillis())
-                        .put("source", body.optString("source", "App"))
-                        .put("category", body.optString("category", "APP_ERROR"))
-                        .put("user_message", body.optString("userMessage", ""))
-                        .put("assistant_reply", body.optString("assistantReply", ""))
-                        .put("reason", body.optString("reason", ""));
+                        .put("source", limitStr(body.optString("source", "App"), 160))
+                        .put("category", limitStr(body.optString("category", "APP_ERROR"), 60))
+                        .put("user_message", limitStr(body.optString("userMessage", ""), 800))
+                        .put("assistant_reply", limitStr(body.optString("assistantReply", ""), 800))
+                        .put("reason", limitStr(body.optString("reason", ""), 400));
                 troubles.put(t);
                 while (troubles.length() > 200) troubles.remove(0);
                 writeHausmeisterStore(store);
@@ -490,7 +663,7 @@ public final class LocalMapServer {
                 return;
             }
             if ("POST".equals(method) && "/api/hausmeister/clear".equals(path)) {
-                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                JSONObject body = parseJsonBody(bodyStr);
                 boolean clearNotes = body.optBoolean("clearNotes", false);
                 boolean clearShots = body.optBoolean("clearScreenshots", false);
                 boolean clearTroubles = body.optBoolean("clearTroubles", false);
@@ -510,22 +683,22 @@ public final class LocalMapServer {
                 return;
             }
             if ("POST".equals(method) && "/api/hausmeister/prefs".equals(path)) {
-                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                JSONObject body = parseJsonBody(bodyStr);
                 if (body.has("showReplies")) store.put("showReplies", body.optBoolean("showReplies", true));
                 writeHausmeisterStore(store);
                 sendJson(out, 200, store.toString());
                 return;
             }
-            sendJson(out, 404, "{\"error\":\"Unbekannter Hausmeister-Endpunkt.\"}");
+            sendJson(out, 404, errorJson("Unbekannter Hausmeister-Endpunkt."));
         }
     }
 
     private JSONObject readHausmeisterStore() {
         try {
             if (hausmeisterFile.exists()) {
-                JSONObject raw = new JSONObject(readFileString(hausmeisterFile));
-                if (!raw.has("entries")) raw.put("entries", new JSONArray());
-                if (!raw.has("troubles")) raw.put("troubles", new JSONArray());
+                JSONObject raw = readJsonObjectFile(hausmeisterFile);
+                if (!raw.has("entries") || raw.optJSONArray("entries") == null) raw.put("entries", new JSONArray());
+                if (!raw.has("troubles") || raw.optJSONArray("troubles") == null) raw.put("troubles", new JSONArray());
                 if (!raw.has("showReplies")) raw.put("showReplies", true);
                 return raw;
             }
@@ -553,6 +726,9 @@ public final class LocalMapServer {
             double west = b.getDouble("west");
             double north = b.getDouble("north");
             double east = b.getDouble("east");
+            if (!Double.isFinite(south) || !Double.isFinite(west) || !Double.isFinite(north) || !Double.isFinite(east)) {
+                throw new IllegalArgumentException("Ungültige Bounding-Box.");
+            }
             double cLat = (south + north) * 0.5;
             double cLon = (west + east) * 0.5;
             double latSpan = Math.min(2.6, Math.abs(north - south));
@@ -572,7 +748,7 @@ public final class LocalMapServer {
             conn.setReadTimeout(12000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-            conn.setRequestProperty("User-Agent", "MapBuilderAndroid/1.0");
+            conn.setRequestProperty("User-Agent", "MapBuilderAndroid/1.2");
             byte[] payload = ("data=" + URLEncoder.encode(q, "UTF-8")).getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(payload);
@@ -596,6 +772,25 @@ public final class LocalMapServer {
             }
         }
         return fallback;
+    }
+
+    private String appVersion() {
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            if (pi.versionName != null && !pi.versionName.isEmpty()) return pi.versionName;
+        } catch (Exception ignored) {
+        }
+        return "1.2.0";
+    }
+
+    @SuppressWarnings("deprecation")
+    private int appVersionCode() {
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return pi.versionCode;
+        } catch (Exception ignored) {
+            return 3;
+        }
     }
 
     private SharedPreferences prefs() {
@@ -754,7 +949,14 @@ public final class LocalMapServer {
         }
         int code = conn.getResponseCode();
         InputStream stream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
-        String txt = stream != null ? new String(readAllBytes(stream), StandardCharsets.UTF_8) : "";
+        String txt;
+        if (stream != null) {
+            try (InputStream is = stream) {
+                txt = new String(readAllBytes(is), StandardCharsets.UTF_8);
+            }
+        } else {
+            txt = "";
+        }
         if (code < 200 || code >= 300) {
             throw new IOException("KI-API Fehler (" + code + "): " + txt.substring(0, Math.min(txt.length(), 180)));
         }
@@ -770,6 +972,285 @@ public final class LocalMapServer {
         }
         throw new IllegalArgumentException("KI-Antwort enthielt kein gültiges JSON.");
     }
+
+    // ---------- Sanitizers for untrusted/AI JSON ----------
+
+    private static Map<String, String> defaultPalette() {
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("oceanBase", "#d8c59d");
+        p.put("oceanDeep", "#c2a778");
+        p.put("oceanVignette", "#9e7c4d");
+        p.put("landBase", "#e4d4ae");
+        p.put("landInnerShade", "#ceb382");
+        p.put("ink", "#21160d");
+        p.put("inkSoft", "#4c3823");
+        p.put("inkMuted", "#6f5538");
+        p.put("river", "#322316");
+        p.put("riverFill", "#cdb88b");
+        p.put("lakeFill", "#cbb487");
+        p.put("forestWash", "#b59f6a");
+        p.put("forestDarkWash", "#9c8653");
+        p.put("forestCanopy", "#dfd0a9");
+        p.put("forestShadow", "#3f2e1b");
+        p.put("mountainLight", "#e9dbb8");
+        p.put("mountainShadow", "#23160c");
+        p.put("mountainMid", "#684f32");
+        p.put("snow", "#f4eee0");
+        p.put("desert", "#dec48a");
+        p.put("wasteland", "#9e845d");
+        p.put("grassland", "#d2c897");
+        p.put("marsh", "#aba075");
+        p.put("road", "#5c3c22");
+        p.put("border", "#7e3622");
+        p.put("seaRoute", "#5b4b38");
+        p.put("halo", "rgba(232, 217, 181, 0.78)");
+        p.put("cartoucheFill", "#e1cf9f");
+        p.put("cartoucheAccent", "#8e6d41");
+        p.put("gridLine", "rgba(76, 56, 35, 0.14)");
+        return p;
+    }
+
+    private static JSONObject sanitizeStyleSpec(JSONObject raw, String fallbackId) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject src = raw != null ? raw : new JSONObject();
+            String id = safeSlug(src.optString("id", ""));
+            if (id.isEmpty()) {
+                String fb = safeSlug(fallbackId == null ? "" : fallbackId);
+                id = fb.isEmpty() ? "style-" + Long.toString(System.currentTimeMillis(), 36) : fb;
+            }
+            String name = limitStr(src.optString("name", "Eigener Stil"), 120);
+            if (name.trim().isEmpty()) name = "Eigener Stil";
+            String shortName = limitStr(src.optString("shortName", ""), 30);
+            if (shortName.trim().isEmpty()) shortName = name.substring(0, Math.min(22, name.length()));
+            out.put("id", id);
+            out.put("name", name);
+            out.put("shortName", shortName);
+            out.put("builtin", false);
+            out.put("description", limitStr(src.optString("description", ""), 600));
+            out.put("referenceNote", limitStr(src.optString("referenceNote", ""), 400));
+
+            JSONObject palette = new JSONObject();
+            JSONObject rawPalette = src.optJSONObject("palette");
+            for (Map.Entry<String, String> e : defaultPalette().entrySet()) {
+                String val = e.getValue();
+                if (rawPalette != null) {
+                    String given = rawPalette.optString(e.getKey(), "");
+                    if (!given.isEmpty() && given.length() <= 80) val = given;
+                }
+                palette.put(e.getKey(), val);
+            }
+            out.put("palette", palette);
+
+            String[] sections = {"texture", "coastline", "mountains", "forests", "rivers", "typography", "ornaments", "analysis"};
+            for (String sec : sections) {
+                JSONObject obj = src.optJSONObject(sec);
+                out.put(sec, obj != null ? new JSONObject(obj.toString()) : new JSONObject());
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private static JSONObject sanitizeMapDocument(JSONObject raw) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject src = raw != null ? raw : new JSONObject();
+            int width = clampInt(src.optInt("width", 1200), 200, 4096);
+            int height = clampInt(src.optInt("height", 720), 150, 4096);
+            String id = safeSlug(src.optString("id", ""));
+            if (id.isEmpty()) id = "map-" + Long.toString(System.currentTimeMillis(), 36);
+            String title = limitStr(src.optString("title", "Unbenannt"), 160);
+            if (title.trim().isEmpty()) title = "Unbenannt";
+
+            out.put("version", 1);
+            out.put("id", id);
+            out.put("title", title);
+            out.put("subtitle", limitStr(src.optString("subtitle", ""), 240));
+            out.put("seed", src.optInt("seed", 4201));
+            out.put("source", limitStr(src.optString("source", "manual"), 40));
+            out.put("width", width);
+            out.put("height", height);
+            String styleId = limitStr(src.optString("styleId", "tolkien-parchment"), 80);
+            if (styleId.trim().isEmpty()) styleId = "tolkien-parchment";
+            out.put("styleId", styleId);
+            out.put("filters", copyObject(src.optJSONObject("filters")));
+            out.put("layersVisible", copyObject(src.optJSONObject("layersVisible")));
+
+            JSONArray polys = new JSONArray();
+            JSONArray rawPolys = src.optJSONArray("polygons");
+            if (rawPolys != null) {
+                int n = Math.min(rawPolys.length(), 600);
+                for (int i = 0; i < n; i++) {
+                    JSONObject p = rawPolys.optJSONObject(i);
+                    if (p == null) continue;
+                    JSONArray pts = sanitizePoints(p.optJSONArray("points"), 3, 2500, width, height);
+                    if (pts.length() < 3) continue;
+                    polys.put(new JSONObject()
+                            .put("id", limitStr(p.optString("id", ""), 80))
+                            .put("kind", limitStr(p.optString("kind", "landmass"), 40))
+                            .put("name", limitStr(p.optString("name", ""), 160))
+                            .put("seed", p.optInt("seed", 0))
+                            .put("points", pts)
+                            .put("props", copyObject(p.optJSONObject("props"))));
+                }
+            }
+            out.put("polygons", polys);
+
+            JSONArray lines = new JSONArray();
+            JSONArray rawLines = src.optJSONArray("polylines");
+            if (rawLines != null) {
+                int n = Math.min(rawLines.length(), 600);
+                for (int i = 0; i < n; i++) {
+                    JSONObject l = rawLines.optJSONObject(i);
+                    if (l == null) continue;
+                    JSONArray pts = sanitizePoints(l.optJSONArray("points"), 2, 2500, width, height);
+                    if (pts.length() < 2) continue;
+                    lines.put(new JSONObject()
+                            .put("id", limitStr(l.optString("id", ""), 80))
+                            .put("kind", limitStr(l.optString("kind", "river"), 40))
+                            .put("name", limitStr(l.optString("name", ""), 160))
+                            .put("seed", l.optInt("seed", 0))
+                            .put("points", pts)
+                            .put("props", copyObject(l.optJSONObject("props"))));
+                }
+            }
+            out.put("polylines", lines);
+
+            JSONArray points = new JSONArray();
+            JSONArray rawPoints = src.optJSONArray("points");
+            if (rawPoints != null) {
+                int n = Math.min(rawPoints.length(), 800);
+                for (int i = 0; i < n; i++) {
+                    JSONObject pt = rawPoints.optJSONObject(i);
+                    if (pt == null) continue;
+                    double x = finite(pt.optDouble("x", Double.NaN), Double.NaN);
+                    double y = finite(pt.optDouble("y", Double.NaN), Double.NaN);
+                    if (Double.isNaN(x) || Double.isNaN(y)) continue;
+                    points.put(new JSONObject()
+                            .put("id", limitStr(pt.optString("id", ""), 80))
+                            .put("kind", limitStr(pt.optString("kind", "city"), 40))
+                            .put("name", limitStr(pt.optString("name", ""), 160))
+                            .put("x", clampDouble(x, -width * 0.25, width * 1.25))
+                            .put("y", clampDouble(y, -height * 0.25, height * 1.25))
+                            .put("seed", pt.optInt("seed", 0))
+                            .put("props", copyObject(pt.optJSONObject("props"))));
+                }
+            }
+            out.put("points", points);
+
+            JSONArray labels = new JSONArray();
+            JSONArray rawLabels = src.optJSONArray("labels");
+            if (rawLabels != null) {
+                int n = Math.min(rawLabels.length(), 400);
+                for (int i = 0; i < n; i++) {
+                    JSONObject lb = rawLabels.optJSONObject(i);
+                    if (lb == null) continue;
+                    String text = limitStr(lb.optString("text", "").trim(), 200);
+                    if (text.isEmpty()) continue;
+                    JSONObject nl = new JSONObject()
+                            .put("id", limitStr(lb.optString("id", ""), 80))
+                            .put("text", text)
+                            .put("role", limitStr(lb.optString("role", "region"), 30))
+                            .put("x", clampDouble(lb.optDouble("x", width / 2.0), -width * 0.25, width * 1.25))
+                            .put("y", clampDouble(lb.optDouble("y", height / 2.0), -height * 0.25, height * 1.25))
+                            .put("fontSize", clampDouble(lb.optDouble("fontSize", 16), 6, 96))
+                            .put("tracking", clampDouble(lb.optDouble("tracking", 2.5), -5, 30))
+                            .put("italic", lb.optBoolean("italic", false))
+                            .put("rotation", clampDouble(lb.optDouble("rotation", 0), -360, 360));
+                    JSONArray path = sanitizePoints(lb.optJSONArray("path"), 2, 600, width, height);
+                    if (path.length() >= 2) nl.put("path", path);
+                    labels.put(nl);
+                }
+            }
+            out.put("labels", labels);
+
+            JSONObject rawOrn = src.optJSONObject("ornaments");
+            JSONObject orn = copyObject(rawOrn);
+            if (!orn.has("border")) orn.put("border", true);
+            JSONObject cart = orn.optJSONObject("cartouche");
+            if (cart == null) cart = new JSONObject();
+            if (!cart.has("title")) cart.put("title", title);
+            if (!cart.has("subtitle")) cart.put("subtitle", out.optString("subtitle"));
+            orn.put("cartouche", cart);
+            JSONObject compass = orn.optJSONObject("compass");
+            if (compass == null) compass = new JSONObject();
+            if (!compass.has("visible")) compass.put("visible", true);
+            orn.put("compass", compass);
+            JSONObject scaleBar = orn.optJSONObject("scaleBar");
+            if (scaleBar == null) scaleBar = new JSONObject();
+            orn.put("scaleBar", scaleBar);
+            out.put("ornaments", orn);
+
+            JSONObject override = src.optJSONObject("styleOverride");
+            if (override != null) {
+                out.put("styleOverride", sanitizeStyleSpec(override, styleId));
+            }
+            out.put("updatedAt", src.optString("updatedAt", isoNow()));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private static JSONArray sanitizePoints(JSONArray raw, int minCount, int maxCount, int width, int height) {
+        JSONArray out = new JSONArray();
+        if (raw == null) return out;
+        int n = Math.min(raw.length(), maxCount);
+        for (int i = 0; i < n; i++) {
+            Object item = raw.opt(i);
+            double x = Double.NaN;
+            double y = Double.NaN;
+            if (item instanceof JSONArray) {
+                JSONArray pair = (JSONArray) item;
+                if (pair.length() >= 2) {
+                    x = finite(pair.optDouble(0, Double.NaN), Double.NaN);
+                    y = finite(pair.optDouble(1, Double.NaN), Double.NaN);
+                }
+            } else if (item instanceof JSONObject) {
+                JSONObject pair = (JSONObject) item;
+                x = finite(pair.optDouble("x", Double.NaN), Double.NaN);
+                y = finite(pair.optDouble("y", Double.NaN), Double.NaN);
+            }
+            if (Double.isNaN(x) || Double.isNaN(y)) continue;
+            try {
+                out.put(new JSONArray()
+                        .put(clampDouble(x, -width * 0.25, width * 1.25))
+                        .put(clampDouble(y, -height * 0.25, height * 1.25)));
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static JSONObject copyObject(JSONObject src) {
+        if (src == null) return new JSONObject();
+        try {
+            return new JSONObject(src.toString());
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static double finite(double value, double fallback) {
+        return Double.isFinite(value) ? value : fallback;
+    }
+
+    private static double clampDouble(double value, double min, double max) {
+        double v = Double.isFinite(value) ? value : 0;
+        return Math.max(min, Math.min(max, Math.round(v * 10.0) / 10.0));
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static String limitStr(String value, int maxLen) {
+        if (value == null) return "";
+        String v = value;
+        return v.length() > maxLen ? v.substring(0, maxLen) : v;
+    }
+
+    // ---------- Utilities ----------
 
     private static String defaultModel(String provider, boolean vision) {
         if ("openai".equals(provider)) return vision ? "gpt-4o" : "gpt-4o-mini";
@@ -806,7 +1287,20 @@ public final class LocalMapServer {
         if (p.endsWith(".png")) return "image/png";
         if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
         if (p.endsWith(".webp")) return "image/webp";
+        if (p.endsWith(".ico")) return "image/x-icon";
+        if (p.endsWith(".woff2")) return "font/woff2";
+        if (p.endsWith(".woff")) return "font/woff";
+        if (p.endsWith(".txt")) return "text/plain; charset=utf-8";
         return "application/octet-stream";
+    }
+
+    private static String errorJson(String message) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("error", message == null || message.isEmpty() ? "Fehler" : message);
+        } catch (Exception ignored) {
+        }
+        return obj.toString();
     }
 
     private static void sendJson(OutputStream out, int status, String json) throws IOException {
@@ -817,28 +1311,47 @@ public final class LocalMapServer {
         sendBytes(out, status, "text/plain; charset=utf-8", text.getBytes(StandardCharsets.UTF_8), "no-store");
     }
 
+    private static String statusText(int status) {
+        switch (status) {
+            case 200: return "OK";
+            case 201: return "Created";
+            case 400: return "Bad Request";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
+            case 413: return "Payload Too Large";
+            case 431: return "Request Header Fields Too Large";
+            case 500: return "Internal Server Error";
+            default: return "Error";
+        }
+    }
+
     private static void sendBytes(OutputStream out, int status, String mime, byte[] data, String cache) throws IOException {
-        String statusText = status == 200 ? "OK" : status == 201 ? "Created" : status == 400 ? "Bad Request"
-                : status == 403 ? "Forbidden" : status == 404 ? "Not Found" : "Error";
-        String header = "HTTP/1.1 " + status + " " + statusText + "\r\n"
+        String header = "HTTP/1.1 " + status + " " + statusText(status) + "\r\n"
                 + "Content-Type: " + mime + "\r\n"
                 + "Content-Length: " + data.length + "\r\n"
                 + "Cache-Control: " + cache + "\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
         out.write(data);
         out.flush();
     }
 
-    private static String readLine(InputStream in) throws IOException {
+    private static String readLine(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        boolean any = false;
         int b;
         while ((b = in.read()) != -1) {
+            any = true;
             if (b == '\n') break;
-            if (b != '\r') baos.write(b);
+            if (b != '\r') {
+                if (baos.size() >= maxBytes) throw new IOException("line-too-long");
+                baos.write(b);
+            }
         }
-        if (b == -1 && baos.size() == 0) return null;
-        return baos.toString("UTF-8");
+        if (!any) return null;
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
     }
 
     private static byte[] readExact(InputStream in, int len) throws IOException {
@@ -846,7 +1359,7 @@ public final class LocalMapServer {
         int off = 0;
         while (off < len) {
             int r = in.read(buf, off, len - off);
-            if (r < 0) break;
+            if (r < 0) throw new IOException("unexpected end of stream");
             off += r;
         }
         return buf;
@@ -866,9 +1379,55 @@ public final class LocalMapServer {
         }
     }
 
+    private static JSONObject readJsonObjectFile(File f) throws Exception {
+        String content = readFileString(f);
+        try {
+            return new JSONObject(content);
+        } catch (JSONException corrupt) {
+            File parent = f.getAbsoluteFile().getParentFile();
+            if (parent != null) {
+                File backup = new File(parent, f.getName() + ".corrupt-" + System.currentTimeMillis());
+                try {
+                    f.renameTo(backup);
+                } catch (Exception ignored) {
+                }
+            }
+            throw corrupt;
+        }
+    }
+
     private static void writeFileString(File f, String content) throws IOException {
-        try (FileOutputStream fos = new FileOutputStream(f)) {
-            fos.write(content.getBytes(StandardCharsets.UTF_8));
+        File abs = f.getAbsoluteFile();
+        File parent = abs.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        byte[] data = content.getBytes(StandardCharsets.UTF_8);
+        File tmp = new File(parent, abs.getName() + ".tmp-" + System.nanoTime());
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(data);
+            fos.flush();
+            try { fos.getFD().sync(); } catch (IOException ignored) {}
+        }
+        boolean moved = tmp.renameTo(abs);
+        if (!moved && abs.exists()) {
+            File old = new File(parent, abs.getName() + ".old-" + System.nanoTime());
+            if (abs.renameTo(old)) {
+                moved = tmp.renameTo(abs);
+                if (moved) {
+                    if (!old.delete()) old.deleteOnExit();
+                } else {
+                    if (!old.renameTo(abs)) {
+                        // best effort restore
+                    }
+                }
+            }
+        }
+        if (!moved) {
+            try (FileOutputStream fos = new FileOutputStream(abs)) {
+                fos.write(data);
+                fos.flush();
+                try { fos.getFD().sync(); } catch (IOException ignored) {}
+            }
+            if (!tmp.delete()) tmp.deleteOnExit();
         }
     }
 }

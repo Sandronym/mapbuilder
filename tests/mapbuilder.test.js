@@ -21,6 +21,8 @@ import { importSvgToMapDocument } from '../shared/importers/svgImporter.js';
 import { DEMO_PRESETS, getDemoMap } from '../shared/presets/demoMaps.js';
 import { validateMapDocument } from '../shared/schema/mapDocument.js';
 import { BUILTIN_STYLES, validateStyleSpec } from '../shared/schema/styleSpec.js';
+import { APP_VERSION, APP_VERSION_CODE } from '../shared/version.js';
+import { icon } from '../public/js/icons.js';
 
 describe('Schema & Presets', () => {
   it('validates all 4 built-in demo maps', () => {
@@ -98,6 +100,56 @@ describe('Importers (SVG, GeoJSON, Overpass, Image Vectorizer, Style Analyzer)',
     assert.ok(doc.polylines.some((l) => l.kind === 'river'));
     assert.equal(doc.points.length, 1);
     assert.equal(doc.labels[0].text, 'Nordmark');
+  });
+
+  it('applies SVG group/child transforms, decodes entities, and skips defs', () => {
+    const svg = `<svg viewBox="0 0 100 100">
+      <defs>
+        <rect id="ocean" x="0" y="0" width="100" height="100" fill="#1e88e5"/>
+        <text x="10" y="10">Versteckt</text>
+      </defs>
+      <g transform="translate(10, 20) scale(2)">
+        <rect id="forest_zone" x="5" y="5" width="10" height="10" fill="#2e7d32"/>
+        <text x="10" y="15">A &amp; B &#x2192; C</text>
+      </g>
+    </svg>`;
+    const doc = importSvgToMapDocument(svg);
+    assert.equal(validateMapDocument(doc).valid, true);
+    // scale = min((1200 - 84) / 100, (720 - 84) / 100) = 6.36
+    const scale = 6.36;
+    const offX = (1200 - 100 * scale) / 2;
+    const offY = (720 - 100 * scale) / 2;
+    const expected = (lx, ly) => [offX + lx * scale, offY + ly * scale];
+    assert.equal(doc.polygons.length, 1, 'rect inside defs must be skipped');
+    const poly = doc.polygons[0];
+    assert.equal(poly.id, 'forest_zone');
+    assert.equal(poly.kind, 'forest');
+    const [ex, ey] = expected(20, 30);
+    assert.ok(Math.abs(poly.points[0][0] - ex) < 0.05);
+    assert.ok(Math.abs(poly.points[0][1] - ey) < 0.05);
+    assert.equal(doc.labels.length, 1);
+    assert.equal(doc.labels[0].text, 'A & B → C');
+    const [tx, ty] = expected(30, 50);
+    assert.ok(Math.abs(doc.labels[0].x - tx) < 0.05);
+    assert.ok(Math.abs(doc.labels[0].y - ty) < 0.05);
+  });
+
+  it('supports matrix transforms and nested groups in SVG import', () => {
+    const svg = `<svg viewBox="0 0 200 100">
+      <g transform="matrix(1 0 0 1 20 10)">
+        <g transform="rotate(0) translate(10, 5)">
+          <polygon id="landmass_main" points="0,0 20,0 20,10 0,10" fill="#c9a66b"/>
+        </g>
+      </g>
+    </svg>`;
+    const doc = importSvgToMapDocument(svg);
+    assert.equal(doc.polygons.length, 1);
+    const scale = Math.min((1200 - 84) / 200, (720 - 84) / 100);
+    const offX = (1200 - 200 * scale) / 2;
+    const offY = (720 - 100 * scale) / 2;
+    const [ex, ey] = [offX + 30 * scale, offY + 15 * scale];
+    assert.ok(Math.abs(doc.polygons[0].points[0][0] - ex) < 0.05);
+    assert.ok(Math.abs(doc.polygons[0].points[0][1] - ey) < 0.05);
   });
 
   it('imports GeoJSON FeatureCollection & Overpass JSON', () => {
@@ -183,6 +235,54 @@ describe('Exporters (SVG & GeoJSON)', () => {
     const gj = exportMapToGeoJson(doc);
     assert.equal(gj.type, 'FeatureCollection');
     assert.ok(gj.features.length >= doc.polygons.length + doc.polylines.length + doc.points.length);
+    assert.equal(gj.properties.coordinateSpace, 'pixel');
+    assert.equal(gj.properties.yAxis, 'up');
+  });
+
+  it('round-trips pixel-space GeoJSON exports 1:1', () => {
+    const doc = getDemoMap('mittelland');
+    doc.title = 'Pixel Roundtrip';
+    const gj = exportMapToGeoJson(doc);
+    const back = importGeoJsonToMapDocument(gj);
+    assert.equal(validateMapDocument(back).valid, true);
+    assert.equal(back.title, 'Pixel Roundtrip');
+    assert.equal(back.width, doc.width);
+    assert.equal(back.height, doc.height);
+    assert.equal(back.polygons.length, doc.polygons.length);
+    assert.equal(back.polylines.length, doc.polylines.length);
+    assert.equal(back.points.length, doc.points.length);
+    for (let i = 0; i < doc.points.length; i++) {
+      assert.equal(back.points[i].kind, doc.points[i].kind);
+      assert.equal(back.points[i].name, doc.points[i].name);
+      assert.ok(Math.abs(back.points[i].x - doc.points[i].x) < 0.01);
+      assert.ok(Math.abs(back.points[i].y - doc.points[i].y) < 0.01);
+    }
+    // Every returned polygon vertex must match an original pixel-space vertex
+    // (simplification may drop intermediate points, but no lon/lat collapse).
+    for (let i = 0; i < doc.polygons.length; i++) {
+      const orig = doc.polygons[i].points;
+      const backPts = back.polygons[i].points;
+      assert.ok(backPts.length >= 3);
+      for (const [bx, by] of backPts) {
+        const matched = orig.some(([ox, oy]) => Math.abs(ox - bx) < 0.01 && Math.abs(oy - by) < 0.01);
+        assert.ok(matched, `Round-tripped polygon ${i} vertex (${bx}, ${by}) does not match any source vertex`);
+      }
+    }
+  });
+
+  it('normalizes GeoJSON with explicit pixel metadata and missing feature name', () => {
+    const gj = {
+      type: 'FeatureCollection',
+      properties: { width: 600, height: 360, coordinateSpace: 'pixel', yAxis: 'down' },
+      features: [
+        { type: 'Feature', properties: { kind: 'city' }, geometry: { type: 'Point', coordinates: [300, 180] } },
+      ],
+    };
+    const doc = importGeoJsonToMapDocument(gj);
+    assert.equal(doc.points.length, 1);
+    assert.ok(Math.abs(doc.points[0].x - 600) < 0.01);
+    assert.ok(Math.abs(doc.points[0].y - 360) < 0.01);
+    assert.equal(validateMapDocument(doc).valid, true);
   });
 });
 
@@ -208,6 +308,7 @@ describe('HTTP Server & REST API', () => {
   it('serves health, index.html, shared modules, and blocks traversal', async () => {
     const h = await fetch(`${baseUrl}/api/health`).then((r) => r.json());
     assert.equal(h.ok, true);
+    assert.equal(h.version, APP_VERSION);
 
     const html = await fetch(`${baseUrl}/`).then((r) => r.text());
     assert.ok(html.includes('MapBuilder'));
@@ -364,5 +465,47 @@ describe('Frontend Syntax & Static DOM Integrity', () => {
       }
     }
     assert.deepEqual(missing, [], `Unmatched DOM IDs: ${missing.join(', ')}`);
+  });
+
+  it('keeps version in sync across package.json, shared/version.js and AndroidManifest.xml', () => {
+    const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+    assert.equal(pkg.version, APP_VERSION);
+    const manifest = fs.readFileSync('android/AndroidManifest.xml', 'utf8');
+    assert.ok(manifest.includes(`android:versionName="${APP_VERSION}"`));
+    assert.ok(manifest.includes(`android:versionCode="${APP_VERSION_CODE}"`));
+    assert.ok(manifest.includes('android:allowBackup="false"'));
+    assert.ok(manifest.includes('android:enableOnBackInvokedCallback="true"'));
+    const indexHtml = fs.readFileSync('public/index.html', 'utf8');
+    assert.ok(indexHtml.includes('/css/fonts.css'));
+  });
+
+  it('ships all declared offline fonts and icon assets', () => {
+    const css = fs.readFileSync('public/css/fonts.css', 'utf8');
+    const urls = [...css.matchAll(/url\(['"]?([^'")]+)['"]?\)/g)].map((m) => m[1]);
+    assert.ok(urls.length >= 7, `Expected >= 7 @font-face files, got ${urls.length}`);
+    for (const rel of urls) {
+      const file = path.resolve('public/css', rel);
+      assert.ok(fs.existsSync(file), `Missing font: ${rel}`);
+      const bytes = fs.readFileSync(file);
+      assert.ok(bytes.length > 1000, `Font too small: ${rel}`);
+      assert.equal(bytes.subarray(0, 4).toString('latin1'), 'wOF2', `Not a WOFF2 file: ${rel}`);
+    }
+    for (const svgFile of ['assets/icon.svg', 'public/assets/icon.svg']) {
+      const svg = fs.readFileSync(svgFile, 'utf8');
+      assert.ok(svg.includes('<svg') && svg.includes('viewBox="0 0 64 64"'));
+    }
+    // Every icon name referenced in the UI must exist in the icon set.
+    const iconsSrc = fs.readFileSync('public/js/icons.js', 'utf8');
+    const defined = new Set([...iconsSrc.matchAll(/^\s{2}(?:'([a-z-]+)'|([a-z]+)):\s*'/gm)].map((m) => m[1] || m[2]));
+    const used = new Set();
+    for (const file of [...walkJs('public/js')]) {
+      const text = fs.readFileSync(file, 'utf8');
+      for (const m of text.matchAll(/\bicon\('([a-z-]+)'/g)) used.add(m[1]);
+    }
+    assert.ok(used.size >= 10);
+    for (const name of used) {
+      assert.ok(defined.has(name), `Icon "${name}" is used but not defined in icons.js`);
+      assert.ok(icon(name).includes('<svg'), `icon('${name}') did not render svg`);
+    }
   });
 });

@@ -52,7 +52,7 @@ function classifyTags(props = {}, geomType = 'polygon') {
   if (kindHint) {
     if (['landmass', 'lake', 'forest', 'mountain_range', 'hills', 'marsh', 'snow', 'desert', 'wasteland', 'grassland'].includes(kindHint) && geomType === 'polygon') return kindHint;
     if (['river', 'mountain_ridge', 'road', 'trail', 'sea_route', 'border'].includes(kindHint) && geomType === 'polyline') return kindHint;
-    if (['capital', 'city', 'town', 'village', 'castle', 'fortress', 'tower', 'ruins', 'port', 'peak', 'volcano'].includes(kindHint) && geomType === 'point') return kindHint;
+    if (['capital', 'city', 'town', 'village', 'castle', 'fortress', 'tower', 'ruins', 'port', 'peak', 'volcano', 'ship', 'sea_monster'].includes(kindHint) && geomType === 'point') return kindHint;
   }
 
   if (geomType === 'polygon') {
@@ -112,9 +112,34 @@ export function importGeoJsonToMapDocument(input, options = {}) {
   };
   for (const f of features) collect(f?.geometry?.coordinates);
 
-  const project = makeProjector(allCoords);
+  // Exports produced by MapBuilder carry pixel-space coordinates (y-up) in
+  // top-level properties. Re-import those 1:1 instead of treating them as
+  // WGS84 lon/lat (which collapsed everything onto the equator).
+  const propsMeta = data.properties && typeof data.properties === 'object' ? data.properties : {};
+  const srcW = Number(propsMeta.width) > 0 ? Number(propsMeta.width) : null;
+  const srcH = Number(propsMeta.height) > 0 ? Number(propsMeta.height) : null;
+  const looksPixelRange = allCoords.length > 0 && allCoords.every(([x, y]) => {
+    const nx = Number(x);
+    const ny = Number(y);
+    return Number.isFinite(nx) && Number.isFinite(ny)
+      && Math.abs(nx) <= Math.max(100000, (srcW || 0) * 2)
+      && Math.abs(ny) <= Math.max(100000, (srcH || 0) * 2)
+      && (Math.abs(nx) > 180 || Math.abs(ny) > 90 || nx >= 0);
+  });
+  const isPixelSpace = propsMeta.coordinateSpace === 'pixel'
+    || (srcW && srcH && looksPixelRange && allCoords.some(([x, y]) => Math.abs(x) > 180 || Math.abs(y) > 90));
+  const project = isPixelSpace
+    ? (() => {
+        const pw = srcW || DEFAULT_WIDTH;
+        const ph = srcH || DEFAULT_HEIGHT;
+        const sx = DEFAULT_WIDTH / pw;
+        const sy = DEFAULT_HEIGHT / ph;
+        const yUp = propsMeta.yAxis !== 'down';
+        return (x, y) => [Number(x) * sx, yUp ? (ph - Number(y)) * sy : Number(y) * sy];
+      })()
+    : makeProjector(allCoords);
   const doc = createEmptyMapDocument({
-    title: options.title || 'GeoJSON Karte',
+    title: options.title || propsMeta.name || (typeof data.name === 'string' ? data.name : '') || 'GeoJSON Karte',
     subtitle: 'Kartendaten-Import',
     source: 'geojson_import',
     width: DEFAULT_WIDTH,

@@ -2,33 +2,31 @@
 <html lang="de">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#12100e">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#161513">
   <title>MapBuilder — Generatives Kartographie-Studio</title>
   <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
-  <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=IM+Fell+English:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Uncial+Antiqua&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/fonts.css">
   <link rel="stylesheet" href="/css/studio.css">
 </head>
 <body>
   <div id="app" class="studio-shell">
-    <!-- Top Header Bar (56px) -->
     <header class="topbar">
       <div class="brand-cluster">
-        <button id="btn-toggle-left" class="icon-btn mobile-only" type="button" title="Werkzeuge ein-/ausblenden" aria-label="Werkzeuge">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="3" y1="5" x2="17" y2="5"/><line x1="3" y1="10" x2="17" y2="10"/><line x1="3" y1="15" x2="17" y2="15"/></svg>
+        <button id="btn-toggle-left" class="icon-btn mobile-only" type="button" title="Werkzeuge ein-/ausblenden" aria-label="Werkzeuge ein-/ausblenden" aria-controls="left-panel" aria-expanded="false">
+          <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg>
         </button>
         <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
-            <rect x="2" y="2" width="24" height="24" rx="6" fill="#2b2117" stroke="#d4a259" stroke-width="1.5"/>
-            <path d="M14 5L16.8 11.5L23 14L16.8 16.5L14 23L11.2 16.5L5 14L11.2 11.5Z" fill="#d4a259"/>
-            <circle cx="14" cy="14" r="2.2" fill="#181410"/>
+          <svg width="24" height="24" viewBox="0 0 28 28" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="7" fill="#1c1a18" stroke="rgba(212,162,89,.55)" stroke-width="1.2"/>
+            <circle cx="14" cy="14" r="7.4" stroke="#efe9de" stroke-width="1.2" opacity=".82"/>
+            <path d="M17.3 10.7 15.1 15l-4.4 2.3 2.2-4.3 4.4-2.3Z" fill="#d4a259"/>
+            <circle cx="14" cy="14" r="1.3" fill="#171614"/>
           </svg>
         </div>
         <div class="brand-text">
           <span class="brand-title">MapBuilder</span>
-          <input id="project-title-input" class="title-input" type="text" value="Mittelland" title="Kartentitel bearbeiten" aria-label="Kartentitel">
+          <input id="project-title-input" class="title-input" type="text" value="Mittelland" title="Kartentitel bearbeiten" aria-label="Kartentitel" autocomplete="off">
         </div>
       </div>
 
@@ -52,77 +50,84 @@
 
       <div class="topbar-actions">
         <div class="btn-group">
-          <button id="btn-undo" class="icon-btn" type="button" title="Rückgängig (Strg+Z)" disabled>
-            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h9a4 4 0 1 1 0 8h-3"/><path d="M7 5L4 8l3 3"/></svg>
+          <button id="btn-undo" class="icon-btn" type="button" title="Rückgängig (Strg+Z)" aria-label="Rückgängig" disabled>
+            <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
           </button>
-          <button id="btn-redo" class="icon-btn" type="button" title="Wiederholen (Strg+Y)" disabled>
-            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 8H7a4 4 0 1 0 0 8h3"/><path d="M13 5l3 3-3 3"/></svg>
+          <button id="btn-redo" class="icon-btn" type="button" title="Wiederholen (Strg+Y)" aria-label="Wiederholen" disabled>
+            <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
           </button>
         </div>
 
-        <button id="btn-xray" class="pill-btn" type="button" title="Vektor-Röntgen umschalten (V)">
-          <span class="dot"></span><span>Vektor</span>
+        <button id="btn-save" class="primary-btn compact save-btn" type="button" title="Projekt lokal speichern" aria-label="Projekt speichern">
+          <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></svg>
+          <span class="save-label">Speichern</span>
         </button>
 
-        <button id="btn-settings" class="pill-btn" type="button" title="API-Key & KI-Einstellungen">
-          <span id="ai-status-dot" class="status-dot offline"></span><span id="ai-status-label">API &amp; KI</span>
-        </button>
-
-        <button id="btn-save" class="primary-btn compact" type="button" title="Projekt lokal speichern">Speichern</button>
-
-        <button id="btn-toggle-inspector" class="icon-btn active" type="button" title="Inspektor ein-/ausblenden">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><line x1="12.5" y1="3.5" x2="12.5" y2="16.5"/></svg>
+        <button id="btn-toggle-inspector" class="icon-btn active" type="button" title="Inspektor ein-/ausblenden" aria-label="Inspektor ein-/ausblenden" aria-controls="right-panel" aria-expanded="true">
+          <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
         </button>
       </div>
     </header>
 
-    <!-- Main 3-Column Studio Workspace -->
     <main class="workspace">
       <aside id="left-panel" class="side-panel left-panel" aria-label="Werkzeuge und Eingabe"></aside>
 
       <section id="stage" class="canvas-stage" aria-label="Karten-Arbeitsfläche">
         <div id="stage-viewport" class="stage-viewport">
-          <canvas id="map-canvas" width="1200" height="720"></canvas>
-          <canvas id="overlay-canvas" width="1200" height="720"></canvas>
+          <canvas id="map-canvas" width="1200" height="720" aria-label="Kartenansicht"></canvas>
+          <canvas id="overlay-canvas" width="1200" height="720" aria-label="Karten-Overlay"></canvas>
         </div>
 
-        <div id="drop-overlay" class="drop-overlay hidden">
+        <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
           <div class="drop-card">
             <strong>Bild oder Vektor hier ablegen</strong>
             <span>PNG, JPG, WebP, SVG oder GeoJSON</span>
           </div>
         </div>
 
-        <div class="floating-zoom-bar">
-          <button id="btn-zoom-out" class="zoom-btn" type="button" title="Verkleinern">−</button>
+        <div class="floating-zoom-bar" role="group" aria-label="Kartenansicht">
+          <button id="btn-zoom-out" class="zoom-btn" type="button" title="Verkleinern" aria-label="Verkleinern">
+            <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+          </button>
           <span id="zoom-readout" class="zoom-readout">100%</span>
-          <button id="btn-zoom-in" class="zoom-btn" type="button" title="Vergrößern">+</button>
-          <span class="divider"></span>
-          <button id="btn-zoom-fit" class="zoom-btn wide" type="button" title="An Fenster anpassen">Einpassen</button>
-          <button id="btn-grid-toggle" class="zoom-btn wide" type="button" title="Hilfsgitter">Gitter</button>
-          <button id="btn-compare-toggle" class="zoom-btn wide" type="button" title="Filter Vorher/Nachher">Vergleich</button>
+          <button id="btn-zoom-in" class="zoom-btn" type="button" title="Vergrößern" aria-label="Vergrößern">
+            <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+          </button>
+          <span class="divider" aria-hidden="true"></span>
+          <button id="btn-zoom-fit" class="zoom-btn wide" type="button" title="An Fenster anpassen" aria-label="An Fenster anpassen">
+            <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+            <span class="zoom-label">Einpassen</span>
+          </button>
+          <button id="btn-grid-toggle" class="zoom-btn wide" type="button" title="Hilfsgitter" aria-label="Hilfsgitter umschalten" aria-pressed="false">
+            <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span class="zoom-label">Gitter</span>
+          </button>
+          <button id="btn-compare-toggle" class="zoom-btn wide" type="button" title="Filter Vorher/Nachher" aria-label="Vergleich umschalten" aria-pressed="false">
+            <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/></svg>
+            <span class="zoom-label">Vergleich</span>
+          </button>
         </div>
 
         <button id="btn-hausmeister-fab" class="hausmeister-fab" type="button" title="Hausmeister — Notizen, Screenshots &amp; ZIP-Bericht" aria-label="Hausmeister öffnen">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2.1 4.9-4.9 2.1 2.1-4.9z"/></svg>
         </button>
       </section>
 
       <aside id="right-panel" class="side-panel right-panel" aria-label="Ebenen und Objekt-Inspektor"></aside>
+      <div id="mobile-scrim" class="mobile-scrim" aria-hidden="true"></div>
     </main>
 
-    <!-- Bottom Status Bar (30px) -->
     <footer class="statusbar">
       <div class="status-left">
-        <span id="status-hint">Bereit — Mittelland geladen. Ziehen mit Leertaste verschiebt die Ansicht.</span>
+        <span id="status-hint">Bereit — Mittelland geladen. Ziehen auf der Karte verschiebt die Ansicht, zwei Finger zoomen.</span>
       </div>
       <div class="status-right">
         <span id="status-coords" class="mono">X: — · Y: —</span>
-        <span class="sep">|</span>
+        <span class="sep" aria-hidden="true">·</span>
         <span id="status-counts" class="mono">0 P · 0 L · 0 Pt</span>
-        <span class="sep">|</span>
+        <span class="sep" aria-hidden="true">·</span>
         <span id="status-style">Tolkien Pergament</span>
-        <span class="sep">|</span>
+        <span class="sep" aria-hidden="true">·</span>
         <span id="status-render" class="mono">0 ms</span>
       </div>
     </footer>

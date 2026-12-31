@@ -4,6 +4,7 @@
  * `screenshots/notiz_<id>_<n>.<ext>`) so reviews and feedback workflows stay 100% consistent.
  */
 
+import { APP_VERSION, APP_VERSION_CODE } from '../version.js';
 import { buildZipBytes } from './zipBuilder.js';
 
 export const HAUSMEISTER_ZIP_NAME = 'mapbuilder-hausmeister.zip';
@@ -62,7 +63,7 @@ export function hausmeisterZipAttachmentRef(entryId, index, att) {
   return `screenshots/notiz_${entryId}_${index + 1}.${extFromAttachment(att)}`;
 }
 
-export function formatHausmeisterNotesText(entries = [], { appVersion = '1.1.0', versionCode = 2 } = {}) {
+export function formatHausmeisterNotesText(entries = [], { appVersion = APP_VERSION, versionCode = APP_VERSION_CODE } = {}) {
   const lines = [
     'MapBuilder – Hausmeister-Notizen',
     `App-Version: ${appVersion} (Build ${versionCode})`,
@@ -86,7 +87,7 @@ export function formatHausmeisterNotesText(entries = [], { appVersion = '1.1.0',
   return `${lines.join('\n')}\n`;
 }
 
-export function formatTroublesLogText(troubles = [], { appVersion = '1.1.0', versionCode = 2 } = {}) {
+export function formatTroublesLogText(troubles = [], { appVersion = APP_VERSION, versionCode = APP_VERSION_CODE } = {}) {
   const lines = [
     'MapBuilder – Troubles-Log (Fehler, Import & KI-Probleme)',
     `App-Version: ${appVersion} (Build ${versionCode})`,

@@ -47,10 +47,10 @@ export class MapStage {
 
   fitToViewport() {
     const rect = this.stageEl.getBoundingClientRect();
-    const availW = Math.max(320, rect.width - 44);
-    const availH = Math.max(240, rect.height - 64);
+    const availW = Math.max(120, rect.width - 32);
+    const availH = Math.max(120, rect.height - 72);
     const scale = Math.min(availW / state.doc.width, availH / state.doc.height, 1.35);
-    state.zoom = Math.max(0.28, Math.round(scale * 100) / 100);
+    state.zoom = Math.max(0.12, Math.round(scale * 100) / 100);
     state.panX = 0;
     state.panY = 0;
     this.applyTransform();
@@ -280,7 +280,7 @@ export class MapStage {
     this.stageEl.addEventListener('wheel', (e) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      state.zoom = clamp(Math.round(state.zoom * factor * 100) / 100, 0.25, 3.6);
+      state.zoom = clamp(Math.round(state.zoom * factor * 100) / 100, 0.12, 3.6);
       this.applyTransform();
     }, { passive: false });
 
@@ -376,6 +376,15 @@ export class MapStage {
           return;
         }
         const hit = this.hitTest(mx, my);
+        if (!hit && e.pointerType === 'touch') {
+          // One-finger pan on empty canvas for touch devices
+          this.dragMode = 'pan';
+          this.dragStartClient = [e.clientX, e.clientY];
+          this.dragStartPan = [state.panX, state.panY];
+          this.touchPanMoved = false;
+          this.touchTapClearsSelection = Boolean(state.selectedId);
+          return;
+        }
         state.selectedId = hit;
         if (hit) {
           const found = findFeatureById(hit);
@@ -435,7 +444,7 @@ export class MapStage {
         const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const cx = (pts[0].x + pts[1].x) * 0.5;
         const cy = (pts[0].y + pts[1].y) * 0.5;
-        state.zoom = clamp(Math.round(this.pinchStart.zoom * (dist / this.pinchStart.dist) * 100) / 100, 0.25, 3.6);
+        state.zoom = clamp(Math.round(this.pinchStart.zoom * (dist / this.pinchStart.dist) * 100) / 100, 0.12, 3.6);
         state.panX = this.pinchStart.panX + (cx - this.pinchStart.cx);
         state.panY = this.pinchStart.panY + (cy - this.pinchStart.cy);
         this.applyTransform();
@@ -452,8 +461,11 @@ export class MapStage {
       }
 
       if (this.dragMode === 'pan' && this.dragStartClient) {
-        state.panX = this.dragStartPan[0] + (e.clientX - this.dragStartClient[0]);
-        state.panY = this.dragStartPan[1] + (e.clientY - this.dragStartClient[1]);
+        const panDx = e.clientX - this.dragStartClient[0];
+        const panDy = e.clientY - this.dragStartClient[1];
+        if (Math.hypot(panDx, panDy) > 4) this.touchPanMoved = true;
+        state.panX = this.dragStartPan[0] + panDx;
+        state.panY = this.dragStartPan[1] + panDy;
         this.applyTransform();
         return;
       }
@@ -535,6 +547,13 @@ export class MapStage {
       }
       if (this.dragMode === 'pan') {
         this.overlayCanvas.style.cursor = this.spaceDown ? 'grab' : 'default';
+        if (this.touchTapClearsSelection && !this.touchPanMoved) {
+          state.selectedId = null;
+          this.renderOverlay();
+          emit('ui');
+        }
+        this.touchTapClearsSelection = false;
+        this.touchPanMoved = false;
       } else if (this.dragMode === 'vertex' || (this.dragMode === 'move' && this.hasPushedMove)) {
         this.renderFull();
         emit('ui');

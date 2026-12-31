@@ -211,6 +211,74 @@ function parsePointsAttr(str) {
   return pts;
 }
 
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+
+function mulMatrix(m, n) {
+  return [
+    m[0] * n[0] + m[2] * n[1],
+    m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3],
+    m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4],
+    m[1] * n[4] + m[3] * n[5] + m[5],
+  ];
+}
+
+function applyMatrix(m, [x, y]) {
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+
+function parseTransformMatrix(str) {
+  if (!str) return IDENTITY;
+  let mat = IDENTITY;
+  const rx = /(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)/gi;
+  let m;
+  while ((m = rx.exec(str)) !== null) {
+    const fn = m[1].toLowerCase();
+    const args = (m[2].match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g) || []).map(Number);
+    let t = IDENTITY;
+    if (fn === 'matrix' && args.length >= 6) {
+      t = args.slice(0, 6);
+    } else if (fn === 'translate') {
+      t = [1, 0, 0, 1, args[0] || 0, args[1] || 0];
+    } else if (fn === 'scale') {
+      const sx = args[0] ?? 1;
+      const sy = args[1] ?? sx;
+      t = [sx, 0, 0, sy, 0, 0];
+    } else if (fn === 'rotate') {
+      const rad = ((args[0] || 0) * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const rot = [cos, sin, -sin, cos, 0, 0];
+      if (args.length >= 3) {
+        const [, cx, cy] = args;
+        t = mulMatrix(mulMatrix([1, 0, 0, 1, cx, cy], rot), [1, 0, 0, 1, -cx, -cy]);
+      } else {
+        t = rot;
+      }
+    } else if (fn === 'skewx') {
+      t = [1, 0, Math.tan(((args[0] || 0) * Math.PI) / 180), 1, 0, 0];
+    } else if (fn === 'skewy') {
+      t = [1, Math.tan(((args[0] || 0) * Math.PI) / 180), 0, 1, 0, 0];
+    }
+    mat = mulMatrix(mat, t);
+  }
+  return mat;
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)));
+}
+
+const SKIP_SUBTREES = new Set(['defs', 'clippath', 'mask', 'pattern', 'marker', 'symbol', 'metadata', 'title', 'desc', 'style', 'script']);
+
 export function importSvgToMapDocument(svgString, options = {}) {
   const src = String(svgString || '');
   const rootMatch = src.match(/<svg\b[^>]*>/i);
@@ -250,13 +318,76 @@ export function importSvgToMapDocument(svgString, options = {}) {
     styleId: options.styleId || 'tolkien-parchment',
   });
 
-  // Track element shapes
-  const tagRx = /<(path|polygon|polyline|rect|circle|ellipse|line)\b([^>]*)>/gi;
-  let match;
   let count = 0;
+  let skipDepth = 0;
+  const matStack = [IDENTITY];
+
+  const tagRx = /<(\/?)([A-Za-z][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
+  let match;
   while ((match = tagRx.exec(src)) !== null) {
-    const tag = match[1].toLowerCase();
-    const attrs = match[2];
+    const isClose = match[1] === '/';
+    const rawTag = match[2].toLowerCase();
+    const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
+    const attrs = match[3] || '';
+    const selfClose = match[4] === '/' || /\/\s*$/.test(attrs);
+
+    if (isClose) {
+      if (SKIP_SUBTREES.has(tag)) {
+        if (skipDepth > 0) skipDepth--;
+        continue;
+      }
+      if (skipDepth > 0) continue;
+      if (tag === 'g' || tag === 'a' || tag === 'svg' || tag === 'svg') {
+        if (matStack.length > 1) matStack.pop();
+      }
+      continue;
+    }
+
+    if (SKIP_SUBTREES.has(tag)) {
+      if (!selfClose) skipDepth++;
+      continue;
+    }
+    if (skipDepth > 0) continue;
+
+    const parentMat = matStack[matStack.length - 1];
+    const localMat = parseTransformMatrix(parseAttr(attrs, 'transform'));
+    const mat = mulMatrix(parentMat, localMat);
+
+    if (tag === 'g' || tag === 'a' || tag === 'svg') {
+      if (!selfClose) matStack.push(mat);
+      continue;
+    }
+
+    if (tag === 'text') {
+      if (selfClose) continue;
+      const closeIdx = src.toLowerCase().indexOf('</text>', tagRx.lastIndex);
+      const inner = closeIdx >= 0 ? src.slice(tagRx.lastIndex, closeIdx) : '';
+      if (closeIdx >= 0) {
+        const closeEnd = src.indexOf('>', closeIdx);
+        tagRx.lastIndex = closeEnd >= 0 ? closeEnd + 1 : closeIdx + 7;
+      }
+      const rawText = decodeXmlEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')).trim();
+      if (!rawText) continue;
+      const x = parseFloat(parseAttr(attrs, 'x') || String(vbW / 2));
+      const y = parseFloat(parseAttr(attrs, 'y') || String(vbH / 2));
+      const p = tx(applyMatrix(mat, [x, y]));
+      doc.labels.push({
+        id: `lbl_svg_${doc.labels.length + 1}`,
+        text: rawText,
+        role: 'region',
+        x: p[0],
+        y: p[1],
+        fontSize: 15,
+        tracking: 2,
+      });
+      continue;
+    }
+
+    if (!['path', 'polygon', 'polyline', 'rect', 'circle', 'ellipse', 'line'].includes(tag)) continue;
+
+    const mapPt = (p) => tx(applyMatrix(mat, p));
+    const det = Math.abs(mat[0] * mat[3] - mat[1] * mat[2]);
+    const transformScale = Math.sqrt(det) || 1;
     const id = parseAttr(attrs, 'id') || `svg_${++count}`;
     const cls = parseAttr(attrs, 'class') || '';
     const style = parseAttr(attrs, 'style') || '';
@@ -267,7 +398,7 @@ export function importSvgToMapDocument(svgString, options = {}) {
       const d = parseAttr(attrs, 'd');
       const subpaths = parseSvgPathData(d);
       subpaths.forEach((sp, si) => {
-        const mapped = sp.points.map(tx);
+        const mapped = sp.points.map(mapPt);
         const closed = sp.closed || (mapped.length > 3 && Math.hypot(mapped[0][0] - mapped[mapped.length - 1][0], mapped[0][1] - mapped[mapped.length - 1][1]) < 6);
         const kind = classifyByMeta(id, cls, fill, stroke, closed);
         if (closed && mapped.length >= 3) {
@@ -278,13 +409,13 @@ export function importSvgToMapDocument(svgString, options = {}) {
         }
       });
     } else if (tag === 'polygon') {
-      const pts = parsePointsAttr(parseAttr(attrs, 'points')).map(tx);
+      const pts = parsePointsAttr(parseAttr(attrs, 'points')).map(mapPt);
       if (pts.length >= 3) {
         const kind = classifyByMeta(id, cls, fill, stroke, true);
         doc.polygons.push({ id, kind, name: id, points: pts, props: {} });
       }
     } else if (tag === 'polyline') {
-      const pts = parsePointsAttr(parseAttr(attrs, 'points')).map(tx);
+      const pts = parsePointsAttr(parseAttr(attrs, 'points')).map(mapPt);
       if (pts.length >= 2) {
         const kind = classifyByMeta(id, cls, fill, stroke, false);
         doc.polylines.push({ id, kind, name: id, points: pts, props: {} });
@@ -295,7 +426,7 @@ export function importSvgToMapDocument(svgString, options = {}) {
       const w = parseFloat(parseAttr(attrs, 'width') || '0');
       const h = parseFloat(parseAttr(attrs, 'height') || '0');
       if (w > 2 && h > 2 && !(w >= vbW * 0.96 && h >= vbH * 0.96)) {
-        const pts = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(tx);
+        const pts = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(mapPt);
         const kind = classifyByMeta(id, cls, fill, stroke, true);
         doc.polygons.push({ id, kind, name: id, points: pts, props: {} });
       }
@@ -304,14 +435,14 @@ export function importSvgToMapDocument(svgString, options = {}) {
       const cy = parseFloat(parseAttr(attrs, 'cy') || '0');
       const rx = parseFloat(parseAttr(attrs, tag === 'circle' ? 'r' : 'rx') || '0');
       const ry = parseFloat(parseAttr(attrs, tag === 'circle' ? 'r' : 'ry') || '0');
-      const center = tx([cx, cy]);
-      if (rx * scale < 9 && ry * scale < 9) {
+      const center = mapPt([cx, cy]);
+      if (rx * scale * transformScale < 9 && ry * scale * transformScale < 9) {
         doc.points.push({ id, kind: 'city', name: '', x: center[0], y: center[1], props: { size: 0.95 } });
       } else if (rx > 0 && ry > 0) {
         const pts = [];
         for (let a = 0; a < 16; a++) {
           const ang = (a / 16) * Math.PI * 2;
-          pts.push(tx([cx + Math.cos(ang) * rx, cy + Math.sin(ang) * ry]));
+          pts.push(mapPt([cx + Math.cos(ang) * rx, cy + Math.sin(ang) * ry]));
         }
         const kind = classifyByMeta(id, cls, fill, stroke, true);
         doc.polygons.push({ id, kind, name: id, points: pts, props: {} });
@@ -322,28 +453,8 @@ export function importSvgToMapDocument(svgString, options = {}) {
       const x2 = parseFloat(parseAttr(attrs, 'x2') || '0');
       const y2 = parseFloat(parseAttr(attrs, 'y2') || '0');
       const kind = classifyByMeta(id, cls, fill, stroke, false);
-      doc.polylines.push({ id, kind, name: id, points: [tx([x1, y1]), tx([x2, y2])], props: {} });
+      doc.polylines.push({ id, kind, name: id, points: [mapPt([x1, y1]), mapPt([x2, y2])], props: {} });
     }
-  }
-
-  // Labels from <text>
-  const textRx = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
-  while ((match = textRx.exec(src)) !== null) {
-    const attrs = match[1];
-    const rawText = match[2].replace(/<[^>]+>/g, '').trim();
-    if (!rawText) continue;
-    const x = parseFloat(parseAttr(attrs, 'x') || String(vbW / 2));
-    const y = parseFloat(parseAttr(attrs, 'y') || String(vbH / 2));
-    const p = tx([x, y]);
-    doc.labels.push({
-      id: `lbl_svg_${doc.labels.length + 1}`,
-      text: rawText,
-      role: 'region',
-      x: p[0],
-      y: p[1],
-      fontSize: 15,
-      tracking: 2,
-    });
   }
 
   return normalizeMapDocument(doc);

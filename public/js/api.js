@@ -3,10 +3,13 @@
  */
 
 async function request(url, options = {}) {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
+  const token = window.AndroidBridge?.getApiToken?.();
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {}),
+  };
+  if (token) headers['X-MapBuilder-Token'] = token;
+  const res = await fetch(url, { ...options, headers });
   let data = null;
   try {
     data = await res.json();

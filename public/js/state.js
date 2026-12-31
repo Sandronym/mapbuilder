@@ -1,13 +1,16 @@
 /**
- * Reactive central studio state with Undo/Redo stack.
+ * Reactive central studio state with Undo/Redo stack and autosave helpers.
+ * History snapshots capture the document, active style, filters and preset so
+ * style-lab tweaks and filter changes undo/redo together with geometry edits.
  */
 
 import { getDemoMap } from '/shared/presets/demoMaps.js';
 import { DEFAULT_FILTERS } from '/shared/renderer/filterEngine.js';
-import { cloneMapDocument } from '/shared/schema/mapDocument.js';
-import { BUILTIN_STYLES } from '/shared/schema/styleSpec.js';
+import { cloneMapDocument, normalizeMapDocument } from '/shared/schema/mapDocument.js';
+import { BUILTIN_STYLES, deepMerge, normalizeStyleSpec } from '/shared/schema/styleSpec.js';
 
 const MAX_HISTORY = 45;
+export const WORKSTATE_KEY = 'mapbuilder_workstate_v1';
 
 export const state = {
   doc: getDemoMap('mittelland'),
@@ -87,8 +90,28 @@ export function emit(channel = 'all') {
   for (const fn of listeners) fn(channel, state);
 }
 
+function makeSnapshot() {
+  return {
+    doc: cloneMapDocument(state.doc),
+    activeStyle: structuredClone(state.activeStyle),
+    filters: { ...state.filters },
+    filterPresetId: state.filterPresetId,
+  };
+}
+
+function applySnapshot(snapshot) {
+  if (!snapshot) return;
+  state.doc = cloneMapDocument(snapshot.doc);
+  if (snapshot.activeStyle) state.activeStyle = structuredClone(snapshot.activeStyle);
+  state.filters = { ...DEFAULT_FILTERS, ...(snapshot.filters || {}) };
+  state.doc.filters = { ...state.filters };
+  state.filterPresetId = snapshot.filterPresetId || state.filterPresetId;
+  state.selectedId = null;
+  state.hoveredId = null;
+}
+
 export function pushHistory() {
-  state.history.push(cloneMapDocument(state.doc));
+  state.history.push(makeSnapshot());
   if (state.history.length > MAX_HISTORY) state.history.shift();
   state.future = [];
   state.dirty = true;
@@ -96,9 +119,8 @@ export function pushHistory() {
 
 export function undo() {
   if (state.history.length === 0) return false;
-  state.future.push(cloneMapDocument(state.doc));
-  state.doc = state.history.pop();
-  state.selectedId = null;
+  state.future.push(makeSnapshot());
+  applySnapshot(state.history.pop());
   emit('doc');
   emit('ui');
   return true;
@@ -106,9 +128,8 @@ export function undo() {
 
 export function redo() {
   if (state.future.length === 0) return false;
-  state.history.push(cloneMapDocument(state.doc));
-  state.doc = state.future.pop();
-  state.selectedId = null;
+  state.history.push(makeSnapshot());
+  applySnapshot(state.future.pop());
   emit('doc');
   emit('ui');
   return true;
@@ -116,20 +137,94 @@ export function redo() {
 
 export function replaceDocument(nextDoc, { keepHistory = true } = {}) {
   if (keepHistory) pushHistory();
-  state.doc = nextDoc;
+  const doc = normalizeMapDocument(nextDoc);
+  state.doc = doc;
   state.selectedId = null;
-  if (nextDoc.filters) state.filters = { ...DEFAULT_FILTERS, ...nextDoc.filters };
-  const matchedStyle = state.styles.find((s) => s.id === nextDoc.styleId);
-  if (matchedStyle) state.activeStyle = structuredClone(matchedStyle);
+  state.hoveredId = null;
+  if (doc.filters) state.filters = { ...DEFAULT_FILTERS, ...doc.filters };
+  doc.filters = { ...state.filters };
+
+  const matchedStyle = state.styles.find((s) => s.id === doc.styleId)
+    || BUILTIN_STYLES.find((s) => s.id === doc.styleId)
+    || null;
+  if (matchedStyle) {
+    let style = matchedStyle;
+    if (doc.styleOverride && typeof doc.styleOverride === 'object') {
+      style = normalizeStyleSpec(deepMerge(matchedStyle, doc.styleOverride), matchedStyle.id);
+    }
+    state.activeStyle = structuredClone(style);
+  }
   emit('doc');
   emit('ui');
 }
 
 export function setActiveStyle(styleSpec) {
-  state.activeStyle = structuredClone(styleSpec);
-  state.doc.styleId = styleSpec.id;
+  pushHistory();
+  state.activeStyle = normalizeStyleSpec(styleSpec, styleSpec?.id || 'tolkien-parchment');
+  if (styleSpec?.id) state.activeStyle.id = styleSpec.id;
+  state.doc.styleId = state.activeStyle.id;
+  delete state.doc.styleOverride;
+  state.dirty = true;
   emit('render');
   emit('ui');
+}
+
+/**
+ * Persist the current fine-tuned style on the document so save/reload and
+ * project switching keep custom palette/scale tweaks.
+ */
+export function markStyleOverride() {
+  try {
+    state.doc.styleOverride = JSON.parse(JSON.stringify(state.activeStyle));
+  } catch {
+    state.doc.styleOverride = structuredClone(state.activeStyle);
+  }
+  state.dirty = true;
+}
+
+export function serializeWorkstate() {
+  return {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    doc: state.doc,
+    activeStyle: state.activeStyle,
+    filters: state.filters,
+    filterPresetId: state.filterPresetId,
+    phase: state.phase,
+    inputTab: state.inputTab,
+    activeTool: state.activeTool,
+  };
+}
+
+export function restoreWorkstate(raw) {
+  if (!raw || typeof raw !== 'object' || !raw.doc || typeof raw.doc !== 'object') return false;
+  try {
+    const doc = normalizeMapDocument(raw.doc);
+    const matched = state.styles.find((s) => s.id === doc.styleId)
+      || BUILTIN_STYLES.find((s) => s.id === doc.styleId)
+      || BUILTIN_STYLES[0];
+    let active = raw.activeStyle && typeof raw.activeStyle === 'object'
+      ? normalizeStyleSpec(raw.activeStyle, matched.id)
+      : structuredClone(matched);
+    if (!raw.activeStyle && doc.styleOverride && typeof doc.styleOverride === 'object') {
+      active = normalizeStyleSpec(deepMerge(matched, doc.styleOverride), matched.id);
+    } else if (raw.activeStyle && doc.styleOverride && typeof doc.styleOverride === 'object') {
+      active = normalizeStyleSpec(deepMerge(active, doc.styleOverride), active.id);
+    }
+    state.doc = doc;
+    state.activeStyle = structuredClone(active);
+    state.filters = { ...DEFAULT_FILTERS, ...(raw.filters || doc.filters || {}) };
+    state.doc.filters = { ...state.filters };
+    state.filterPresetId = typeof raw.filterPresetId === 'string' ? raw.filterPresetId : 'custom';
+    if (['input', 'edit', 'style', 'filter', 'export'].includes(raw.phase)) state.phase = raw.phase;
+    if (typeof raw.inputTab === 'string') state.inputTab = raw.inputTab;
+    if (typeof raw.activeTool === 'string') state.activeTool = raw.activeTool;
+    state.selectedId = null;
+    state.hoveredId = null;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function findFeatureById(id) {

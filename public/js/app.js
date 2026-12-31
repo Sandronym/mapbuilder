@@ -12,19 +12,27 @@ import { analyzeStyleFromImageData } from '/shared/importers/styleAnalyzer.js';
 import { importSvgToMapDocument } from '/shared/importers/svgImporter.js';
 import { getDemoMap } from '/shared/presets/demoMaps.js';
 import { DEFAULT_FILTERS, FILTER_PRESETS } from '/shared/renderer/filterEngine.js';
-import { BUILTIN_STYLES } from '/shared/schema/styleSpec.js';
-import { makeId } from '/shared/schema/mapDocument.js';
+import { BUILTIN_STYLES, normalizeStyleSpec } from '/shared/schema/styleSpec.js';
+import { makeId, normalizeMapDocument } from '/shared/schema/mapDocument.js';
+import { APP_VERSION } from '/shared/version.js';
 import { api } from './api.js';
 import { MapStage } from './canvas/mapStage.js';
 import { renderLeftPanel, renderRightPanel } from './components/panels.js';
 import { WORLD_PRESETS, mountWorldMapPicker } from './components/worldMapPicker.js';
+import { icon } from './icons.js';
+import { confirmDialog } from './modals/confirm.js';
 import { openHausmeisterModal, recordTrouble } from './modals/hausmeisterModal.js';
+import { handleBackModal, hasOpenModal } from './modals/modalA11y.js';
 import { openSettingsModal } from './modals/settingsModal.js';
 import {
+  WORKSTATE_KEY,
   findFeatureById,
+  markStyleOverride,
   pushHistory,
   redo,
   replaceDocument,
+  restoreWorkstate,
+  serializeWorkstate,
   setActiveStyle,
   state,
   subscribe,
@@ -35,9 +43,16 @@ const leftPanel = document.getElementById('left-panel');
 const rightPanel = document.getElementById('right-panel');
 const titleInput = document.getElementById('project-title-input');
 const workspaceEl = document.querySelector('.workspace');
+const toggleLeftBtn = document.getElementById('btn-toggle-left');
+const toggleRightBtn = document.getElementById('btn-toggle-inspector');
+const mobileScrim = document.getElementById('mobile-scrim');
+const mobileMQ = window.matchMedia('(max-width: 960px)');
+
+// ---------- Toast & trouble logging ----------
 
 function showToast(msg, type = 'info') {
   const container = document.getElementById('toast-container');
+  if (!container) return;
   const el = document.createElement('div');
   el.className = `toast ${type}`;
   el.textContent = msg;
@@ -63,27 +78,112 @@ function currentScreenLabel() {
   return base;
 }
 
+// ---------- Local autosave (workstate) ----------
+
+const AUTOSAVE_DEBOUNCE_MS = 350;
+let autosaveEnabled = false;
+let autosaveTimer = null;
+let autosaveWarned = false;
+
+function saveWorkstateNow() {
+  if (!autosaveEnabled) return;
+  if (autosaveTimer) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+  }
+  try {
+    localStorage.setItem(WORKSTATE_KEY, JSON.stringify(serializeWorkstate()));
+    autosaveWarned = false;
+  } catch {
+    if (!autosaveWarned) {
+      autosaveWarned = true;
+      showToast('Autosave fehlgeschlagen: lokaler Speicher voll.', 'error');
+    }
+  }
+}
+
+function scheduleAutosave() {
+  if (!autosaveEnabled) return;
+  if (autosaveTimer) clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => {
+    autosaveTimer = null;
+    saveWorkstateNow();
+  }, AUTOSAVE_DEBOUNCE_MS);
+}
+
+document.addEventListener('input', scheduleAutosave, true);
+document.addEventListener('change', scheduleAutosave, true);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveWorkstateNow();
+});
+window.addEventListener('pagehide', saveWorkstateNow);
+
+// ---------- Status line ----------
+
+function setText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function setPressed(id, active) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.toggle('active', active);
+  el.setAttribute('aria-pressed', String(Boolean(active)));
+}
+
 function updateStatus() {
-  document.getElementById('status-counts').textContent =
-    `${state.doc.polygons.length} P · ${state.doc.polylines.length} L · ${state.doc.points.length} Pt`;
-  document.getElementById('status-style').textContent = state.activeStyle.shortName || state.activeStyle.name;
-  document.getElementById('status-render').textContent = `${state.lastRenderMs} ms`;
-  document.getElementById('btn-undo').disabled = state.history.length === 0;
-  document.getElementById('btn-redo').disabled = state.future.length === 0;
-  document.getElementById('btn-xray').classList.toggle('active', state.showVectorOverlay);
-  document.getElementById('btn-grid-toggle').classList.toggle('active', state.showGrid);
-  document.getElementById('btn-compare-toggle').classList.toggle('active', state.compareActive);
-  titleInput.value = state.doc.title || 'Unbenannt';
+  setText('status-counts', `${state.doc.polygons.length} P · ${state.doc.polylines.length} L · ${state.doc.points.length} Pt`);
+  setText('status-style', state.activeStyle.shortName || state.activeStyle.name);
+  setText('status-render', `${state.lastRenderMs} ms`);
+
+  const undoBtn = document.getElementById('btn-undo');
+  if (undoBtn) undoBtn.disabled = state.history.length === 0;
+  const redoBtn = document.getElementById('btn-redo');
+  if (redoBtn) redoBtn.disabled = state.future.length === 0;
+
+  const xrayBtn = document.getElementById('btn-xray');
+  if (xrayBtn) {
+    xrayBtn.classList.toggle('active', state.showVectorOverlay);
+    xrayBtn.setAttribute('aria-pressed', String(state.showVectorOverlay));
+  }
+  setPressed('btn-grid-toggle', state.showGrid);
+  setPressed('btn-compare-toggle', state.compareActive);
+
+  if (titleInput && document.activeElement !== titleInput) {
+    titleInput.value = state.doc.title || 'Unbenannt';
+  }
 
   const dot = document.getElementById('ai-status-dot');
   const lbl = document.getElementById('ai-status-label');
-  dot.className = `status-dot ${state.config.configured ? 'online' : 'offline'}`;
-  lbl.textContent = state.config.configured ? `KI: ${state.config.provider}` : 'API & KI';
+  if (dot) dot.className = `status-dot ${state.config.configured ? 'online' : 'offline'}`;
+  if (lbl) lbl.textContent = state.config.configured ? `KI: ${state.config.provider}` : 'API & KI';
+
+  scheduleAutosave();
 }
 
 function setHint(text) {
-  document.getElementById('status-hint').textContent = text;
+  setText('status-hint', text);
 }
+
+// ---------- Settings helper (pending AI action) ----------
+
+let pendingAiAction = null;
+
+function openSettings(action = null) {
+  pendingAiAction = action;
+  openSettingsModal(document.getElementById('settings-modal'), state, {
+    onSaved: () => updateStatus(),
+    onToast: showToast,
+    onClosed: (saved) => {
+      const act = pendingAiAction;
+      pendingAiAction = null;
+      if (saved && typeof act === 'function') act();
+    },
+  });
+}
+
+// ---------- Canvas stage ----------
 
 const stage = new MapStage({
   stageEl: document.getElementById('stage'),
@@ -91,22 +191,101 @@ const stage = new MapStage({
   mapCanvas: document.getElementById('map-canvas'),
   overlayCanvas: document.getElementById('overlay-canvas'),
   onStatus: updateStatus,
-  onCoords: (x, y) => {
-    document.getElementById('status-coords').textContent = `X: ${x} · Y: ${y}`;
-  },
+  onCoords: (x, y) => setText('status-coords', `X: ${x} · Y: ${y}`),
   onToast: showToast,
 });
 
+// ---------- Mobile drawers ----------
+
+let mobileDrawer = null; // 'left' | 'right' | null
+
+function isMobileViewport() {
+  return mobileMQ.matches;
+}
+
+function syncTopbarButtons() {
+  const mobile = isMobileViewport();
+  const leftOpen = mobile && mobileDrawer === 'left';
+  const rightOpen = mobile && mobileDrawer === 'right';
+  if (toggleLeftBtn) {
+    toggleLeftBtn.classList.toggle('active', leftOpen);
+    toggleLeftBtn.setAttribute('aria-expanded', String(leftOpen));
+  }
+  if (toggleRightBtn) {
+    const active = mobile ? rightOpen : state.inspectorOpen;
+    toggleRightBtn.classList.toggle('active', active);
+    toggleRightBtn.setAttribute('aria-expanded', String(active));
+  }
+}
+
+function syncPanelInteractivity() {
+  const mobile = isMobileViewport();
+  const leftOpen = mobile && mobileDrawer === 'left';
+  const rightOpen = mobile && mobileDrawer === 'right';
+
+  if (mobile && !leftOpen) leftPanel.setAttribute('inert', '');
+  else leftPanel.removeAttribute('inert');
+  if (mobile && !rightOpen) rightPanel.setAttribute('inert', '');
+  else rightPanel.removeAttribute('inert');
+
+  if (mobile) {
+    leftPanel.setAttribute('aria-hidden', String(!leftOpen));
+    rightPanel.setAttribute('aria-hidden', String(!rightOpen));
+  } else {
+    leftPanel.removeAttribute('aria-hidden');
+    rightPanel.removeAttribute('aria-hidden');
+  }
+
+  if (mobileScrim) mobileScrim.setAttribute('aria-hidden', String(!(leftOpen || rightOpen)));
+
+  syncTopbarButtons();
+}
+
+function setMobileDrawer(side) {
+  if (side && !isMobileViewport()) return;
+  mobileDrawer = side || null;
+  const mobile = isMobileViewport();
+  workspaceEl.classList.toggle('mobile-left-open', mobile && mobileDrawer === 'left');
+  workspaceEl.classList.toggle('mobile-right-open', mobile && mobileDrawer === 'right');
+  syncPanelInteractivity();
+}
+
+mobileMQ.addEventListener?.('change', () => {
+  if (!isMobileViewport()) mobileDrawer = null;
+  if (isMobileViewport()) {
+    workspaceEl.classList.remove('inspector-hidden');
+  } else {
+    workspaceEl.classList.remove('mobile-left-open', 'mobile-right-open');
+    workspaceEl.classList.toggle('inspector-hidden', !state.inspectorOpen);
+  }
+  setMobileDrawer(null);
+  setTimeout(() => stage.fitToViewport(), 40);
+});
+
+if (toggleLeftBtn) {
+  toggleLeftBtn.onclick = () => setMobileDrawer(mobileDrawer === 'left' ? null : 'left');
+}
+if (mobileScrim) {
+  mobileScrim.onclick = () => setMobileDrawer(null);
+}
+
+// ---------- Panel rendering ----------
+
 function refreshPanels() {
   document.querySelectorAll('.phase-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.phase === state.phase);
+    const active = btn.dataset.phase === state.phase;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-current', active ? 'step' : 'false');
   });
   renderLeftPanel(leftPanel, state);
   renderRightPanel(rightPanel, state);
   bindLeftPanelHandlers();
   bindRightPanelHandlers();
+  syncPanelInteractivity();
   updateStatus();
 }
+
+// ---------- Helpers ----------
 
 function loadImageFileToDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -150,16 +329,32 @@ function blobToBase64(blob) {
   });
 }
 
-async function downloadBlob(blob, filename) {
+function dataUrlToBlob(dataUrl) {
+  const str = String(dataUrl || '');
+  const comma = str.indexOf(',');
+  const meta = comma >= 0 ? str.slice(0, comma) : 'data:application/octet-stream;base64';
+  const mime = /data:([^;]+)/.exec(meta)?.[1] || 'application/octet-stream';
+  const b64 = comma >= 0 ? str.slice(comma + 1) : '';
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+async function downloadBlob(blob, filename, label = 'Datei') {
   if (window.AndroidBridge?.saveExport) {
     try {
       const b64 = await blobToBase64(blob);
-      const savedPath = window.AndroidBridge.saveExport(filename, blob.type || 'application/octet-stream', b64);
-      showToast(`Gespeichert: ${savedPath || filename}`, 'success');
-      return;
+      const saved = window.AndroidBridge.saveExport(filename, blob.type || 'application/octet-stream', b64);
+      if (saved && String(saved).startsWith('Geteilt')) {
+        showToast(String(saved), 'success');
+      } else {
+        showToast(`Gespeichert: ${saved || filename}`, 'success');
+      }
+      return { ok: true, label };
     } catch (err) {
       showToast(`Speicherfehler: ${err.message}`, 'error');
-      return;
+      return { ok: false, label };
     }
   }
   const url = URL.createObjectURL(blob);
@@ -170,13 +365,55 @@ async function downloadBlob(blob, filename) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`${label} exportiert!`, 'success');
+  return { ok: true, label };
+}
+
+async function runExport(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    await fn();
+  } catch (err) {
+    showToast(`Export fehlgeschlagen: ${err.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function slugTitle() {
   return (state.doc.title || 'mapbuilder').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'karte';
 }
 
+// ---------- History gating for continuous inputs ----------
+
+const historyGate = new WeakMap();
+
+function pushHistoryOnce(el) {
+  if (!el) {
+    pushHistory();
+    return;
+  }
+  if (historyGate.get(el)) return;
+  historyGate.set(el, true);
+  pushHistory();
+}
+
+function trackHistory(el) {
+  if (!el) return;
+  const reset = () => historyGate.delete(el);
+  el.addEventListener('focus', reset);
+  el.addEventListener('pointerdown', reset);
+  el.addEventListener('change', reset);
+}
+
+// ---------- Left panel handlers ----------
+
 function bindLeftPanelHandlers() {
+  leftPanel.querySelectorAll('[data-close-drawer]').forEach((btn) => {
+    btn.onclick = () => setMobileDrawer(null);
+  });
+
   // Input sub-tabs
   leftPanel.querySelectorAll('[data-input-tab]').forEach((btn) => {
     btn.onclick = () => {
@@ -217,26 +454,30 @@ function bindLeftPanelHandlers() {
     };
   }
 
+  const runAiTextToMap = async () => {
+    if (!state.config.configured) {
+      openSettings(runAiTextToMap);
+      return;
+    }
+    const btn = leftPanel.querySelector('#btn-gen-ai');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `${icon('compass', { size: 16 })}<span>Generiere mit KI…</span>`;
+    }
+    try {
+      const res = await api.aiTextToMap(state.textPrompt);
+      const doc = normalizeMapDocument({ ...res.document, styleId: state.activeStyle.id });
+      replaceDocument(doc);
+      stage.fitToViewport();
+      showToast('KI-Karte erstellt!', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      refreshPanels();
+    }
+  };
   const genAiBtn = leftPanel.querySelector('#btn-gen-ai');
-  if (genAiBtn) {
-    genAiBtn.onclick = async () => {
-      if (!state.config.configured) {
-        openSettingsModal(document.getElementById('settings-modal'), state, { onSaved: updateStatus, onToast: showToast });
-        return;
-      }
-      genAiBtn.disabled = true;
-      genAiBtn.textContent = 'Generiere mit KI...';
-      try {
-        const res = await api.aiTextToMap(state.textPrompt);
-        replaceDocument({ ...res.document, styleId: state.activeStyle.id });
-        showToast('KI-Karte erstellt!', 'success');
-      } catch (err) {
-        showToast(err.message, 'error');
-      } finally {
-        refreshPanels();
-      }
-    };
-  }
+  if (genAiBtn) genAiBtn.onclick = () => { runAiTextToMap(); };
 
   // Image Input
   const imgFileInput = leftPanel.querySelector('#image-file-input');
@@ -313,6 +554,7 @@ function bindLeftPanelHandlers() {
         });
         state.imageInput.stats = result.stats;
         replaceDocument(result.document);
+        stage.fitToViewport();
         setHint(`Bild vektorisiert: ${result.stats.polygons} Flächen, ${result.stats.polylines} Linien.`);
         showToast('Bild erfolgreich vektorisiert!', 'success');
       } catch (err) {
@@ -323,26 +565,34 @@ function bindLeftPanelHandlers() {
     };
   }
 
+  const runAiImageToMap = async () => {
+    if (!state.config.configured) {
+      openSettings(runAiImageToMap);
+      return;
+    }
+    if (!state.imageInput.dataUrl) {
+      showToast('Bitte zuerst ein Bild auswählen.', 'info');
+      return;
+    }
+    const btn = leftPanel.querySelector('#btn-vectorize-ai');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `${icon('scan', { size: 16 })}<span>KI analysiert Bild…</span>`;
+    }
+    try {
+      const res = await api.aiImageToMap(state.imageInput.dataUrl, state.imageInput.mode);
+      const doc = normalizeMapDocument({ ...res.document, styleId: state.activeStyle.id });
+      replaceDocument(doc);
+      stage.fitToViewport();
+      showToast('KI-Vektorisierung abgeschlossen!', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      refreshPanels();
+    }
+  };
   const vecAiBtn = leftPanel.querySelector('#btn-vectorize-ai');
-  if (vecAiBtn) {
-    vecAiBtn.onclick = async () => {
-      if (!state.config.configured) {
-        openSettingsModal(document.getElementById('settings-modal'), state, { onSaved: updateStatus, onToast: showToast });
-        return;
-      }
-      vecAiBtn.disabled = true;
-      vecAiBtn.textContent = 'KI analysiert Bild...';
-      try {
-        const res = await api.aiImageToMap(state.imageInput.dataUrl, state.imageInput.mode);
-        replaceDocument({ ...res.document, styleId: state.activeStyle.id });
-        showToast('KI-Vektorisierung abgeschlossen!', 'success');
-      } catch (err) {
-        showToast(err.message, 'error');
-      } finally {
-        refreshPanels();
-      }
-    };
-  }
+  if (vecAiBtn) vecAiBtn.onclick = () => { runAiImageToMap(); };
 
   // Vector import (SVG / GeoJSON)
   const vecFileInput = leftPanel.querySelector('#vector-file-input');
@@ -357,6 +607,7 @@ function bindLeftPanelHandlers() {
       doc = importGeoJsonToMapDocument(trimmed, { title: fileName.replace(/\.[^.]+$/, ''), styleId: state.activeStyle.id });
     }
     replaceDocument(doc);
+    stage.fitToViewport();
     showToast(`Importiert: ${doc.polygons.length} Flächen, ${doc.polylines.length} Linien.`, 'success');
   };
   if (vecFileInput) {
@@ -427,6 +678,7 @@ function bindLeftPanelHandlers() {
           notice = res.notice || 'Deterministische Regionalkarte erstellt.';
         }
         replaceDocument({ ...nextDoc, styleId: state.activeStyle.id });
+        stage.fitToViewport();
         showToast(notice, res.source === 'overpass' ? 'success' : 'info');
       } catch (err) {
         showToast(err.message, 'error');
@@ -450,23 +702,38 @@ function bindLeftPanelHandlers() {
   leftPanel.querySelectorAll('[data-tool]').forEach((btn) => {
     btn.onclick = () => {
       state.activeTool = btn.dataset.tool;
-      setHint(`Werkzeug aktiv: ${btn.textContent.trim()} — Klicke oder ziehe auf der Karte.`);
+      const label = btn.querySelector('.lbl')?.textContent || btn.textContent.trim();
+      setHint(`Werkzeug aktiv: ${label} — Klicke oder ziehe auf der Karte.`);
       refreshPanels();
       stage.renderOverlay();
     };
   });
   const optBrush = leftPanel.querySelector('#opt-brush-size');
   if (optBrush) {
+    trackHistory(optBrush);
     optBrush.oninput = () => {
+      pushHistoryOnce(optBrush);
       state.toolOptions.brushSize = Number(optBrush.value);
       const valSpan = optBrush.parentElement.querySelector('.val');
       if (valSpan) valSpan.textContent = `${state.toolOptions.brushSize}px`;
     };
   }
   const optFor = leftPanel.querySelector('#opt-forest-subtype');
-  if (optFor) optFor.onchange = () => { state.toolOptions.forestSubtype = optFor.value; };
+  if (optFor) {
+    trackHistory(optFor);
+    optFor.onchange = () => {
+      pushHistoryOnce(optFor);
+      state.toolOptions.forestSubtype = optFor.value;
+    };
+  }
   const optLbl = leftPanel.querySelector('#opt-label-text');
-  if (optLbl) optLbl.oninput = () => { state.toolOptions.labelText = optLbl.value; };
+  if (optLbl) {
+    trackHistory(optLbl);
+    optLbl.oninput = () => {
+      pushHistoryOnce(optLbl);
+      state.toolOptions.labelText = optLbl.value;
+    };
+  }
 
   // Styles
   leftPanel.querySelectorAll('[data-style-id]').forEach((card) => {
@@ -482,6 +749,15 @@ function bindLeftPanelHandlers() {
     btn.onclick = async (e) => {
       e.stopPropagation();
       const id = btn.dataset.deleteStyle;
+      const style = state.styles.find((s) => s.id === id);
+      const ok = await confirmDialog({
+        title: 'Stil löschen?',
+        message: `Der benutzerdefinierte Stil „${style?.shortName || style?.name || id}“ wird dauerhaft aus der Bibliothek entfernt.`,
+        confirmLabel: 'Stil löschen',
+        cancelLabel: 'Behalten',
+        danger: true,
+      });
+      if (!ok) return;
       try {
         await api.deleteStyle(id);
         state.styles = state.styles.filter((s) => s.id !== id);
@@ -496,45 +772,63 @@ function bindLeftPanelHandlers() {
     };
   });
   leftPanel.querySelectorAll('[data-style-color]').forEach((inp) => {
+    trackHistory(inp);
     inp.oninput = () => {
+      pushHistoryOnce(inp);
       state.activeStyle.palette[inp.dataset.styleColor] = inp.value;
+      markStyleOverride();
       stage.renderFull();
     };
   });
   leftPanel.querySelectorAll('[data-style-num]').forEach((inp) => {
+    trackHistory(inp);
     inp.oninput = () => {
+      pushHistoryOnce(inp);
       const [sec, key] = inp.dataset.styleNum.split('.');
       state.activeStyle[sec] = state.activeStyle[sec] || {};
       const num = Number(inp.value);
       state.activeStyle[sec][key] = num;
       const valSpan = inp.parentElement.querySelector('.val');
       if (valSpan) valSpan.textContent = key === 'rippleCount' ? String(num) : `${Math.round(num * 100)}%`;
+      markStyleOverride();
       stage.renderFull();
     };
   });
   const cartTitle = leftPanel.querySelector('#cartouche-title-input');
   if (cartTitle) {
+    trackHistory(cartTitle);
     cartTitle.oninput = () => {
+      pushHistoryOnce(cartTitle);
       state.doc.ornaments.cartouche.title = cartTitle.value;
       state.doc.title = cartTitle.value;
-      titleInput.value = cartTitle.value;
+      if (titleInput) titleInput.value = cartTitle.value;
       stage.renderFull();
     };
   }
   const cartSub = leftPanel.querySelector('#cartouche-subtitle-input');
   if (cartSub) {
+    trackHistory(cartSub);
     cartSub.oninput = () => {
+      pushHistoryOnce(cartSub);
       state.doc.ornaments.cartouche.subtitle = cartSub.value;
       stage.renderFull();
     };
   }
   const ornBorder = leftPanel.querySelector('#orn-border-toggle');
   if (ornBorder) {
-    ornBorder.onchange = () => { state.doc.ornaments.border = ornBorder.checked; stage.renderFull(); };
+    ornBorder.onchange = () => {
+      pushHistory();
+      state.doc.ornaments.border = ornBorder.checked;
+      stage.renderFull();
+    };
   }
   const ornCmp = leftPanel.querySelector('#orn-compass-toggle');
   if (ornCmp) {
-    ornCmp.onchange = () => { state.doc.ornaments.compass.visible = ornCmp.checked; stage.renderFull(); };
+    ornCmp.onchange = () => {
+      pushHistory();
+      state.doc.ornaments.compass.visible = ornCmp.checked;
+      stage.renderFull();
+    };
   }
 
   // Style Lab
@@ -563,36 +857,43 @@ function bindLeftPanelHandlers() {
       try {
         const img = await dataUrlToImageData(state.styleLab.dataUrl, 360);
         const res = analyzeStyleFromImageData(img.data, img.width, img.height, { name: state.styleLab.name });
-        state.styleLab.analyzedStyle = res.style;
+        state.styleLab.analyzedStyle = normalizeStyleSpec(res.style, res.style?.id);
         state.styleLab.metrics = res.metrics;
-        setActiveStyle(res.style);
-        showToast(`Stil "${res.style.shortName}" lokal gelernt & angewandt!`, 'success');
+        setActiveStyle(state.styleLab.analyzedStyle);
+        showToast(`Stil "${state.styleLab.analyzedStyle.shortName}" lokal gelernt & angewandt!`, 'success');
       } catch (err) {
         showToast(err.message, 'error');
       }
     };
   }
+  const runAiAnalyzeStyle = async () => {
+    if (!state.config.configured) {
+      openSettings(runAiAnalyzeStyle);
+      return;
+    }
+    if (!state.styleLab.dataUrl) {
+      showToast('Bitte zuerst eine Referenzkarte auswählen.', 'info');
+      return;
+    }
+    const btn = leftPanel.querySelector('#btn-analyze-ai');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `${icon('scan', { size: 16 })}<span>KI analysiert Stil…</span>`;
+    }
+    try {
+      const res = await api.aiAnalyzeStyle(state.styleLab.dataUrl);
+      const style = normalizeStyleSpec(res.style, res.style?.id);
+      state.styleLab.analyzedStyle = style;
+      setActiveStyle(style);
+      showToast(`KI-Stil "${style.shortName}" erstellt!`, 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      refreshPanels();
+    }
+  };
   const anAi = leftPanel.querySelector('#btn-analyze-ai');
-  if (anAi) {
-    anAi.onclick = async () => {
-      if (!state.config.configured) {
-        openSettingsModal(document.getElementById('settings-modal'), state, { onSaved: updateStatus, onToast: showToast });
-        return;
-      }
-      anAi.disabled = true;
-      anAi.textContent = 'KI analysiert Stil...';
-      try {
-        const res = await api.aiAnalyzeStyle(state.styleLab.dataUrl);
-        state.styleLab.analyzedStyle = res.style;
-        setActiveStyle(res.style);
-        showToast(`KI-Stil "${res.style.shortName}" erstellt!`, 'success');
-      } catch (err) {
-        showToast(err.message, 'error');
-      } finally {
-        refreshPanels();
-      }
-    };
-  }
+  if (anAi) anAi.onclick = () => { runAiAnalyzeStyle(); };
   const applyLearned = leftPanel.querySelector('#btn-apply-learned');
   if (applyLearned) {
     applyLearned.onclick = () => {
@@ -621,6 +922,7 @@ function bindLeftPanelHandlers() {
     btn.onclick = () => {
       const fp = FILTER_PRESETS.find((x) => x.id === btn.dataset.filterPreset);
       if (!fp) return;
+      pushHistory();
       state.filterPresetId = fp.id;
       state.filters = { ...DEFAULT_FILTERS, ...fp.values };
       state.doc.filters = { ...state.filters };
@@ -629,7 +931,9 @@ function bindLeftPanelHandlers() {
     };
   });
   leftPanel.querySelectorAll('[data-filter-key]').forEach((inp) => {
+    trackHistory(inp);
     inp.oninput = () => {
+      pushHistoryOnce(inp);
       const k = inp.dataset.filterKey;
       const v = Number(inp.value);
       state.filters[k] = v;
@@ -643,6 +947,7 @@ function bindLeftPanelHandlers() {
   const resetFlt = leftPanel.querySelector('#btn-reset-filters');
   if (resetFlt) {
     resetFlt.onclick = () => {
+      pushHistory();
       state.filterPresetId = 'original';
       state.filters = { ...FILTER_PRESETS[0].values };
       state.doc.filters = { ...state.filters };
@@ -707,48 +1012,39 @@ function bindLeftPanelHandlers() {
   });
   const exPng = leftPanel.querySelector('#btn-export-png');
   if (exPng) {
-    exPng.onclick = () => {
+    exPng.onclick = () => runExport(exPng, async () => {
       const dataUrl = stage.exportPngDataUrl(state.exportScale);
       const filename = `${slugTitle()}-${state.exportScale}x.png`;
-      if (window.AndroidBridge?.saveExport) {
-        const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-        const savedPath = window.AndroidBridge.saveExport(filename, 'image/png', b64);
-        showToast(`PNG gespeichert: ${savedPath || filename}`, 'success');
-        return;
-      }
-      const a = document.createElement('a');
-      a.href = dataUrl;
-      a.download = filename;
-      a.click();
-      showToast('PNG exportiert!', 'success');
-    };
+      const blob = dataUrlToBlob(dataUrl);
+      await downloadBlob(blob, filename, 'PNG');
+    });
   }
   const exSvg = leftPanel.querySelector('#btn-export-svg');
   if (exSvg) {
-    exSvg.onclick = () => {
+    exSvg.onclick = () => runExport(exSvg, async () => {
       const svg = exportMapToSvg(state.doc, state.activeStyle);
-      downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${slugTitle()}.svg`);
-      showToast('Ebenen-SVG exportiert!', 'success');
-    };
+      const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+      await downloadBlob(blob, `${slugTitle()}.svg`, 'Ebenen-SVG');
+    });
   }
   const exJson = leftPanel.querySelector('#btn-export-json');
   if (exJson) {
-    exJson.onclick = () => {
-      downloadBlob(new Blob([JSON.stringify(state.doc, null, 2)], { type: 'application/json' }), `${slugTitle()}.map.json`);
-      showToast('MapDocument JSON exportiert!', 'success');
-    };
+    exJson.onclick = () => runExport(exJson, async () => {
+      const blob = new Blob([JSON.stringify(state.doc, null, 2)], { type: 'application/json' });
+      await downloadBlob(blob, `${slugTitle()}.map.json`, 'MapDocument JSON');
+    });
   }
   const exGj = leftPanel.querySelector('#btn-export-geojson');
   if (exGj) {
-    exGj.onclick = () => {
+    exGj.onclick = () => runExport(exGj, async () => {
       const gj = exportMapToGeoJson(state.doc);
-      downloadBlob(new Blob([JSON.stringify(gj, null, 2)], { type: 'application/geo+json' }), `${slugTitle()}.geojson`);
-      showToast('GeoJSON exportiert!', 'success');
-    };
+      const blob = new Blob([JSON.stringify(gj, null, 2)], { type: 'application/geo+json' });
+      await downloadBlob(blob, `${slugTitle()}.geojson`, 'GeoJSON');
+    });
   }
 
   const saveProjBtn = leftPanel.querySelector('#btn-save-as-project');
-  if (saveProjBtn) saveProjBtn.onclick = saveCurrentProject;
+  if (saveProjBtn) saveProjBtn.onclick = () => { saveCurrentProject(); };
   const refProjBtn = leftPanel.querySelector('#btn-refresh-projects');
   if (refProjBtn) refProjBtn.onclick = loadProjectList;
 
@@ -766,8 +1062,18 @@ function bindLeftPanelHandlers() {
   });
   leftPanel.querySelectorAll('[data-del-project]').forEach((btn) => {
     btn.onclick = async () => {
+      const id = btn.dataset.delProject;
+      const proj = state.projects.find((p) => p.id === id);
+      const ok = await confirmDialog({
+        title: 'Projekt löschen?',
+        message: `Das gespeicherte Projekt „${proj?.title || id}“ wird dauerhaft gelöscht.`,
+        confirmLabel: 'Projekt löschen',
+        cancelLabel: 'Behalten',
+        danger: true,
+      });
+      if (!ok) return;
       try {
-        await api.deleteProject(btn.dataset.delProject);
+        await api.deleteProject(id);
         showToast('Projekt gelöscht.', 'info');
         await loadProjectList();
       } catch (err) {
@@ -777,9 +1083,29 @@ function bindLeftPanelHandlers() {
   });
 }
 
+// ---------- Right panel handlers ----------
+
 function bindRightPanelHandlers() {
+  rightPanel.querySelectorAll('[data-close-drawer]').forEach((btn) => {
+    btn.onclick = () => setMobileDrawer(null);
+  });
+
+  const xrayBtn = rightPanel.querySelector('#btn-xray');
+  if (xrayBtn) {
+    xrayBtn.onclick = () => {
+      state.showVectorOverlay = !state.showVectorOverlay;
+      stage.renderOverlay();
+      updateStatus();
+    };
+  }
+  const settingsBtn = rightPanel.querySelector('#btn-settings');
+  if (settingsBtn) {
+    settingsBtn.onclick = () => openSettings();
+  }
+
   rightPanel.querySelectorAll('[data-layer-toggle]').forEach((chk) => {
     chk.onchange = () => {
+      pushHistory();
       state.doc.layersVisible[chk.dataset.layerToggle] = chk.checked;
       stage.renderFull();
     };
@@ -805,7 +1131,9 @@ function bindRightPanelHandlers() {
 
   const inspName = rightPanel.querySelector('#insp-name');
   if (inspName) {
+    trackHistory(inspName);
     inspName.oninput = () => {
+      pushHistoryOnce(inspName);
       if (collection === 'labels') item.text = inspName.value;
       else item.name = inspName.value;
       stage.renderFull();
@@ -813,11 +1141,17 @@ function bindRightPanelHandlers() {
   }
   const inspSub = rightPanel.querySelector('#insp-subtype');
   if (inspSub) {
-    inspSub.onchange = () => { item.props.subtype = inspSub.value; stage.renderFull(); };
+    inspSub.onchange = () => {
+      pushHistory();
+      item.props.subtype = inspSub.value;
+      stage.renderFull();
+    };
   }
   const inspSize = rightPanel.querySelector('#insp-size');
   if (inspSize) {
+    trackHistory(inspSize);
     inspSize.oninput = () => {
+      pushHistoryOnce(inspSize);
       item.props.size = Number(inspSize.value);
       const v = inspSize.parentElement.querySelector('.val');
       if (v) v.textContent = `${item.props.size.toFixed(2)}×`;
@@ -826,7 +1160,9 @@ function bindRightPanelHandlers() {
   }
   const inspMouth = rightPanel.querySelector('#insp-mouth');
   if (inspMouth) {
+    trackHistory(inspMouth);
     inspMouth.oninput = () => {
+      pushHistoryOnce(inspMouth);
       item.props.mouthWidth = Number(inspMouth.value);
       const v = inspMouth.parentElement.querySelector('.val');
       if (v) v.textContent = `${item.props.mouthWidth.toFixed(1)}px`;
@@ -835,7 +1171,9 @@ function bindRightPanelHandlers() {
   }
   const inspHeight = rightPanel.querySelector('#insp-height');
   if (inspHeight) {
+    trackHistory(inspHeight);
     inspHeight.oninput = () => {
+      pushHistoryOnce(inspHeight);
       item.props.height = Number(inspHeight.value);
       const v = inspHeight.parentElement.querySelector('.val');
       if (v) v.textContent = `${item.props.height.toFixed(2)}×`;
@@ -844,11 +1182,17 @@ function bindRightPanelHandlers() {
   }
   const inspSnow = rightPanel.querySelector('#insp-snow');
   if (inspSnow) {
-    inspSnow.onchange = () => { item.props.snow = inspSnow.checked; stage.renderFull(); };
+    inspSnow.onchange = () => {
+      pushHistory();
+      item.props.snow = inspSnow.checked;
+      stage.renderFull();
+    };
   }
   const inspFs = rightPanel.querySelector('#insp-fontsize');
   if (inspFs) {
+    trackHistory(inspFs);
     inspFs.oninput = () => {
+      pushHistoryOnce(inspFs);
       item.fontSize = Number(inspFs.value);
       const v = inspFs.parentElement.querySelector('.val');
       if (v) v.textContent = `${item.fontSize}px`;
@@ -871,7 +1215,16 @@ function bindRightPanelHandlers() {
   }
   const delBtn = rightPanel.querySelector('#insp-delete');
   if (delBtn) {
-    delBtn.onclick = () => {
+    delBtn.onclick = async () => {
+      const label = collection === 'labels' ? item.text : (item.name || 'Element');
+      const ok = await confirmDialog({
+        title: 'Element löschen?',
+        message: `„${label}“ wird von der Karte entfernt. Mit Undo lässt sich das rückgängig machen.`,
+        confirmLabel: 'Löschen',
+        cancelLabel: 'Behalten',
+        danger: true,
+      });
+      if (!ok) return;
       pushHistory();
       state.doc[collection] = state.doc[collection].filter((x) => x.id !== item.id);
       state.selectedId = null;
@@ -882,17 +1235,30 @@ function bindRightPanelHandlers() {
   }
 }
 
+// ---------- Project persistence ----------
+
+let savingProject = false;
+
 async function saveCurrentProject() {
+  if (savingProject) return;
+  savingProject = true;
+  const btn = document.getElementById('btn-save');
+  if (btn) btn.disabled = true;
   try {
-    state.doc.title = titleInput.value.trim() || state.doc.title;
+    state.doc.title = titleInput?.value.trim() || state.doc.title;
+    state.doc.styleOverride = structuredClone(state.activeStyle);
     state.doc.filters = { ...state.filters };
     const res = await api.saveProject(state.doc);
     state.doc.id = res.project.id;
     state.dirty = false;
     await loadProjectList();
+    refreshPanels();
     showToast(`"${res.project.title}" gespeichert!`, 'success');
   } catch (err) {
     showToast(`Speichern fehlgeschlagen: ${err.message}`, 'error');
+  } finally {
+    savingProject = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -906,51 +1272,35 @@ async function loadProjectList() {
   }
 }
 
-// Topbar & Floating Toolbar Wiring
-const isMobileViewport = () => window.matchMedia('(max-width: 960px)').matches;
-const toggleLeftBtn = document.getElementById('btn-toggle-left');
-if (toggleLeftBtn) {
-  toggleLeftBtn.onclick = () => {
-    workspaceEl.classList.toggle('mobile-left-open');
-    workspaceEl.classList.remove('mobile-right-open');
-    toggleLeftBtn.classList.toggle('active', workspaceEl.classList.contains('mobile-left-open'));
-  };
-}
+// ---------- Topbar & Toolbar Wiring ----------
+
+document.title = `MapBuilder ${APP_VERSION} — Studio`;
 
 document.querySelectorAll('.phase-tab').forEach((btn) => {
   btn.onclick = () => {
     state.phase = btn.dataset.phase;
     if (state.phase !== 'edit') state.activeTool = 'select';
-    if (isMobileViewport()) {
-      workspaceEl.classList.add('mobile-left-open');
-      workspaceEl.classList.remove('mobile-right-open');
-      if (toggleLeftBtn) toggleLeftBtn.classList.add('active');
-    }
+    if (isMobileViewport()) setMobileDrawer('left');
     refreshPanels();
     stage.renderOverlay();
   };
 });
 
-titleInput.onchange = () => {
-  const val = titleInput.value.trim() || 'Unbenannt';
-  state.doc.title = val;
-  if (state.doc.ornaments?.cartouche) state.doc.ornaments.cartouche.title = val;
-  stage.renderFull();
-};
+if (titleInput) {
+  trackHistory(titleInput);
+  titleInput.oninput = () => {
+    pushHistoryOnce(titleInput);
+    const val = titleInput.value.trim() || 'Unbenannt';
+    state.doc.title = val;
+    if (state.doc.ornaments?.cartouche) state.doc.ornaments.cartouche.title = val;
+    const cartTitle = leftPanel.querySelector('#cartouche-title-input');
+    if (cartTitle) cartTitle.value = val;
+    stage.renderFull();
+  };
+}
 
 document.getElementById('btn-undo').onclick = () => undo();
 document.getElementById('btn-redo').onclick = () => redo();
-document.getElementById('btn-xray').onclick = () => {
-  state.showVectorOverlay = !state.showVectorOverlay;
-  stage.renderOverlay();
-  updateStatus();
-};
-document.getElementById('btn-settings').onclick = () => {
-  openSettingsModal(document.getElementById('settings-modal'), state, {
-    onSaved: updateStatus,
-    onToast: showToast,
-  });
-};
 
 const hausmeisterFab = document.getElementById('btn-hausmeister-fab');
 if (hausmeisterFab) {
@@ -982,26 +1332,36 @@ window.addEventListener('unhandledrejection', (ev) => {
     reason: String(ev.reason?.message || ev.reason || 'Promise abgelehnt'),
   });
 });
-document.getElementById('btn-save').onclick = saveCurrentProject;
-document.getElementById('btn-toggle-inspector').onclick = (e) => {
-  if (isMobileViewport()) {
-    workspaceEl.classList.toggle('mobile-right-open');
-    workspaceEl.classList.remove('mobile-left-open');
-    e.currentTarget.classList.toggle('active', workspaceEl.classList.contains('mobile-right-open'));
-    return;
+
+const saveBtn = document.getElementById('btn-save');
+if (saveBtn) saveBtn.onclick = () => { saveCurrentProject(); };
+
+if (toggleRightBtn) {
+  toggleRightBtn.onclick = () => {
+    if (isMobileViewport()) {
+      setMobileDrawer(mobileDrawer === 'right' ? null : 'right');
+      return;
+    }
+    state.inspectorOpen = !state.inspectorOpen;
+    workspaceEl.classList.toggle('inspector-hidden', !state.inspectorOpen);
+    syncTopbarButtons();
+    setTimeout(() => stage.fitToViewport(), 40);
+  };
+}
+
+// Global predictive/hardware back hook for Android
+window.__mapbuilderHandleBack = () => {
+  if (handleBackModal()) return true;
+  if (mobileDrawer) {
+    setMobileDrawer(null);
+    return true;
   }
-  state.inspectorOpen = !state.inspectorOpen;
-  workspaceEl.classList.toggle('inspector-hidden', !state.inspectorOpen);
-  e.currentTarget.classList.toggle('active', state.inspectorOpen);
-  setTimeout(() => stage.fitToViewport(), 40);
+  return false;
 };
 
 // Tap on map stage closes open mobile drawers cleanly
 document.getElementById('overlay-canvas').addEventListener('pointerdown', () => {
-  if (isMobileViewport()) {
-    workspaceEl.classList.remove('mobile-left-open', 'mobile-right-open');
-    if (toggleLeftBtn) toggleLeftBtn.classList.remove('active');
-  }
+  if (mobileDrawer) setMobileDrawer(null);
 });
 
 // Zoom controls
@@ -1010,7 +1370,7 @@ document.getElementById('btn-zoom-in').onclick = () => {
   stage.applyTransform();
 };
 document.getElementById('btn-zoom-out').onclick = () => {
-  state.zoom = Math.max(0.25, Math.round((state.zoom - 0.15) * 100) / 100);
+  state.zoom = Math.max(0.12, Math.round((state.zoom - 0.15) * 100) / 100);
   stage.applyTransform();
 };
 document.getElementById('btn-zoom-fit').onclick = () => stage.fitToViewport();
@@ -1054,6 +1414,7 @@ stageEl.addEventListener('drop', async (e) => {
         ? importSvgToMapDocument(text, { title: file.name })
         : importGeoJsonToMapDocument(text, { title: file.name });
       replaceDocument(doc);
+      stage.fitToViewport();
       showToast(`Vektordatei "${file.name}" importiert!`, 'success');
     }
   } catch (err) {
@@ -1065,6 +1426,7 @@ stageEl.addEventListener('drop', async (e) => {
 window.addEventListener('keydown', (e) => {
   const isTyping = /input|textarea|select/i.test(e.target?.tagName || '');
   if (isTyping) return;
+  if (hasOpenModal()) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
     e.preventDefault();
     undo();
@@ -1076,6 +1438,10 @@ window.addEventListener('keydown', (e) => {
     stage.renderOverlay();
     updateStatus();
   } else if (e.key === 'Escape') {
+    if (mobileDrawer) {
+      setMobileDrawer(null);
+      return;
+    }
     state.selectedId = null;
     state.activeTool = 'select';
     stage.renderOverlay();
@@ -1102,31 +1468,59 @@ subscribe((channel) => {
   }
 });
 
-// Bootstrap backend data + webfont re-render
+// Bootstrap backend data + restored workstate + webfont re-render
 async function init() {
+  let restored = false;
+  try {
+    const raw = localStorage.getItem(WORKSTATE_KEY);
+    if (raw) restored = restoreWorkstate(JSON.parse(raw));
+  } catch {
+    restored = false;
+  }
+
+  if (isMobileViewport()) workspaceEl.classList.remove('inspector-hidden');
+  else workspaceEl.classList.toggle('inspector-hidden', !state.inspectorOpen);
+  setMobileDrawer(null);
   refreshPanels();
+  if (restored) {
+    stage.fitToViewport();
+    stage.renderFull();
+  }
+
   try {
     const [cfgRes, stylesRes, projRes] = await Promise.all([
       api.getConfig(),
       api.listStyles(),
       api.listProjects(),
     ]);
-    state.config = cfgRes;
+    state.config = cfgRes || state.config;
     if (Array.isArray(stylesRes.styles)) {
       const custom = stylesRes.styles.filter((s) => s && !s.builtin && !BUILTIN_STYLES.some((b) => b.id === s.id));
       state.styles = [...BUILTIN_STYLES, ...custom];
-      const cur = state.styles.find((s) => s.id === state.activeStyle.id);
-      if (cur) state.activeStyle = structuredClone(cur);
+      if (!restored) {
+        const cur = state.styles.find((s) => s.id === state.activeStyle.id);
+        if (cur) state.activeStyle = structuredClone(cur);
+      }
     }
     state.projects = projRes.projects || [];
     refreshPanels();
+    if (restored) {
+      stage.fitToViewport();
+      stage.renderFull();
+    }
   } catch {
     // Runs standalone cleanly if backend temporarily unavailable
   }
 
   if (document.fonts?.ready) {
-    document.fonts.ready.then(() => stage.renderFull());
+    document.fonts.ready.then(() => {
+      if (state.phase === 'style') refreshPanels();
+      stage.renderFull();
+    });
   }
+
+  autosaveEnabled = true;
+  scheduleAutosave();
 }
 
 init();
