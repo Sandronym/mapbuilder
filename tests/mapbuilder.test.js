@@ -6,6 +6,13 @@ import { after, before, describe, it } from 'node:test';
 import { createServer } from '../server/index.js';
 import { exportMapToGeoJson } from '../shared/exporters/geojsonExporter.js';
 import { exportMapToSvg } from '../shared/exporters/svgExporter.js';
+import {
+  HAUSMEISTER_GENERIC_REPLIES,
+  buildHausmeisterZipBundle,
+  formatHausmeisterNotesText,
+  formatTroublesLogText,
+  hausmeisterReplyFor,
+} from '../shared/hausmeister/hausmeister.js';
 import { generateMapFromPrompt, parseMapPrompt } from '../shared/generators/textToMap.js';
 import { importGeoJsonToMapDocument, importOverpassToMapDocument } from '../shared/importers/geojsonImporter.js';
 import { vectorizeImageData } from '../shared/importers/imageVectorizer.js';
@@ -263,6 +270,60 @@ describe('HTTP Server & REST API', () => {
     assert.ok(['overpass', 'fallback'].includes(data.source));
     assert.ok(data.notice && data.notice.length > 5);
   });
+
+  it('supports Hausmeister notes, troubles, replies, and valid ZIP bundle generation', async () => {
+    assert.equal(HAUSMEISTER_GENERIC_REPLIES.length, 12);
+    assert.notEqual(hausmeisterReplyFor(1), hausmeisterReplyFor(2));
+
+    const addRes = await fetch(`${baseUrl}/api/hausmeister/entries`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        screen: 'Stile & Labor · Tolkien Pergament',
+        text: 'Gebirgsschatten sieht super aus, bitte noch etwas dichter',
+        attachments: [{ name: 'test.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }],
+      }),
+    });
+    assert.equal(addRes.status, 201);
+    const added = await addRes.json();
+    const entryId = added.entry.id;
+
+    const editRes = await fetch(`${baseUrl}/api/hausmeister/entries/${entryId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Bearbeitete Hausmeister-Notiz' }),
+    });
+    assert.equal(editRes.status, 200);
+
+    const troubleRes = await fetch(`${baseUrl}/api/hausmeister/troubles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'Eingabe · Bild', category: 'IMPORT_ERROR', userMessage: 'test.jpg', reason: 'Test-Trouble' }),
+    });
+    assert.equal(troubleRes.status, 201);
+
+    const stateRes = await fetch(`${baseUrl}/api/hausmeister`).then((r) => r.json());
+    assert.ok(stateRes.entries.some((e) => e.id === entryId));
+    assert.ok(stateRes.troubles.length >= 1);
+
+    const notesTxt = formatHausmeisterNotesText(stateRes.entries);
+    assert.ok(notesTxt.includes('MapBuilder – Hausmeister-Notizen'));
+    assert.ok(notesTxt.includes('screenshots/notiz_'));
+    const troublesTxt = formatTroublesLogText(stateRes.troubles);
+    assert.ok(troublesTxt.includes('IMPORT_ERROR'));
+
+    const zipBytes = buildHausmeisterZipBundle(stateRes.entries, stateRes.troubles);
+    assert.equal(zipBytes[0], 0x50); // 'P'
+    assert.equal(zipBytes[1], 0x4b); // 'K'
+    assert.ok(zipBytes.length > 120);
+
+    // Cleanup test entries cleanly
+    await fetch(`${baseUrl}/api/hausmeister/clear`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clearNotes: true, clearScreenshots: true, clearTroubles: true }),
+    });
+  });
 });
 
 describe('Frontend Syntax & Static DOM Integrity', () => {
@@ -289,10 +350,11 @@ describe('Frontend Syntax & Static DOM Integrity', () => {
       fs.readFileSync('public/index.html', 'utf8'),
       fs.readFileSync('public/js/components/panels.js', 'utf8'),
       fs.readFileSync('public/js/modals/settingsModal.js', 'utf8'),
+      fs.readFileSync('public/js/modals/hausmeisterModal.js', 'utf8'),
       fs.readFileSync('public/js/components/worldMapPicker.js', 'utf8'),
     ].join('\n');
     const declaredIds = new Set([...sources.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
-    const jsFiles = ['public/js/app.js', 'public/js/canvas/mapStage.js', 'public/js/modals/settingsModal.js'];
+    const jsFiles = ['public/js/app.js', 'public/js/canvas/mapStage.js', 'public/js/modals/settingsModal.js', 'public/js/modals/hausmeisterModal.js'];
     const missing = [];
     for (const f of jsFiles) {
       const text = fs.readFileSync(f, 'utf8');

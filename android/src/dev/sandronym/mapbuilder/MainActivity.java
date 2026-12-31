@@ -134,6 +134,8 @@ public class MainActivity extends Activity {
         if (webView != null) {
             webView.evaluateJavascript(
                     "(function(){" +
+                            "var h=document.getElementById('hausmeister-modal');" +
+                            "if(h && !h.classList.contains('hidden')){h.classList.add('hidden');return 'handled';}" +
                             "var m=document.getElementById('settings-modal');" +
                             "if(m && !m.classList.contains('hidden')){m.classList.add('hidden');return 'handled';}" +
                             "var w=document.querySelector('.workspace');" +
@@ -195,6 +197,33 @@ public class MainActivity extends Activity {
                     }
                     return outFile.getAbsolutePath();
                 }
+            } catch (Exception e) {
+                throw new RuntimeException(e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public boolean shareExport(String filename, String mimeType, String base64Data, String subject, String text) {
+            try {
+                byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                String safeName = (filename == null || filename.trim().isEmpty())
+                        ? "mapbuilder-hausmeister.zip"
+                        : filename.replaceAll("[^a-zA-Z0-9._-]", "_");
+                File dir = new File(getCacheDir(), "exports");
+                dir.mkdirs();
+                File outFile = new File(dir, safeName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                }
+                Uri contentUri = Uri.parse("content://" + ExportFileProvider.AUTHORITY + "/" + safeName);
+                Intent intent = new Intent(Intent.ACTION_SEND);
+                intent.setType((mimeType == null || mimeType.isEmpty()) ? "application/zip" : mimeType);
+                intent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                if (subject != null) intent.putExtra(Intent.EXTRA_SUBJECT, subject);
+                if (text != null) intent.putExtra(Intent.EXTRA_TEXT, text);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                runOnUiThread(() -> startActivity(Intent.createChooser(intent, "Hausmeister-ZIP teilen")));
+                return true;
             } catch (Exception e) {
                 throw new RuntimeException(e.getMessage());
             }

@@ -14,6 +14,8 @@ export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(ROOT_DIR, 'data');
 export const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
 export const STYLES_DIR = path.join(DATA_DIR, 'styles');
+export const HAUSMEISTER_DIR = path.join(DATA_DIR, 'hausmeister');
+export const HAUSMEISTER_FILE = path.join(HAUSMEISTER_DIR, 'store.json');
 export const CONFIG_FILE = path.join(DATA_DIR, 'config.local.json');
 
 function safeSlug(id) {
@@ -243,4 +245,126 @@ export async function saveConfig(patch = {}) {
 
   await fs.writeFile(CONFIG_FILE, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
   return getPublicConfig();
+}
+
+// ── Hausmeister & Troubles Persistence ──────────────────────────────────────
+
+async function readHausmeisterRaw() {
+  await fs.mkdir(HAUSMEISTER_DIR, { recursive: true });
+  try {
+    const raw = JSON.parse(await fs.readFile(HAUSMEISTER_FILE, 'utf8'));
+    return {
+      entries: Array.isArray(raw.entries) ? raw.entries : [],
+      troubles: Array.isArray(raw.troubles) ? raw.troubles : [],
+      showReplies: raw.showReplies !== false,
+    };
+  } catch {
+    return { entries: [], troubles: [], showReplies: true };
+  }
+}
+
+async function writeHausmeisterRaw(data) {
+  await fs.mkdir(HAUSMEISTER_DIR, { recursive: true });
+  const tmp = `${HAUSMEISTER_FILE}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+  await fs.rename(tmp, HAUSMEISTER_FILE);
+  return data;
+}
+
+export async function getHausmeisterState() {
+  return readHausmeisterRaw();
+}
+
+export async function addHausmeisterEntry({ screen = 'App', text = '', attachments = [] } = {}) {
+  const cleanText = String(text || '').trim();
+  const cleanAtts = (Array.isArray(attachments) ? attachments : [])
+    .filter((a) => a && typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:'))
+    .slice(0, 6)
+    .map((a) => ({
+      name: String(a.name || 'screenshot.png').slice(0, 80),
+      mimeType: String(a.mimeType || 'image/png').slice(0, 40),
+      dataUrl: a.dataUrl,
+    }));
+  if (!cleanText && cleanAtts.length === 0) {
+    throw Object.assign(new Error('Notiz oder Screenshot erforderlich.'), { status: 400 });
+  }
+  const store = await readHausmeisterRaw();
+  const nextId = store.entries.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0) + 1;
+  const entry = {
+    id: nextId,
+    created_at: Date.now(),
+    screen: String(screen || 'App').trim() || 'App',
+    text: cleanText || '(Screenshot angehängt)',
+    attachments: cleanAtts,
+  };
+  store.entries.push(entry);
+  await writeHausmeisterRaw(store);
+  return { entry, state: store };
+}
+
+export async function updateHausmeisterEntry(id, text) {
+  const numId = Number(id);
+  const cleanText = String(text || '').trim();
+  if (!cleanText) throw Object.assign(new Error('Text darf nicht leer sein.'), { status: 400 });
+  const store = await readHausmeisterRaw();
+  let updated = null;
+  store.entries = store.entries.map((e) => {
+    if (Number(e.id) === numId) {
+      updated = { ...e, text: cleanText };
+      return updated;
+    }
+    return e;
+  });
+  if (!updated) return null;
+  await writeHausmeisterRaw(store);
+  return { entry: updated, state: store };
+}
+
+export async function deleteHausmeisterEntry(id) {
+  const numId = Number(id);
+  const store = await readHausmeisterRaw();
+  const before = store.entries.length;
+  store.entries = store.entries.filter((e) => Number(e.id) !== numId);
+  if (store.entries.length === before) return null;
+  await writeHausmeisterRaw(store);
+  return store;
+}
+
+export async function addTroubleEntry({ source = 'App', category = 'APP_ERROR', userMessage = '', assistantReply = '', reason = '' } = {}) {
+  const store = await readHausmeisterRaw();
+  const nextId = store.troubles.reduce((m, t) => Math.max(m, Number(t.id) || 0), 0) + 1;
+  const entry = {
+    id: nextId,
+    created_at: Date.now(),
+    source: String(source || 'App').trim().slice(0, 60),
+    category: String(category || 'APP_ERROR').trim().slice(0, 40),
+    user_message: String(userMessage || '').trim().slice(0, 500),
+    assistant_reply: String(assistantReply || '').trim().slice(0, 500),
+    reason: String(reason || '').trim().slice(0, 260),
+  };
+  store.troubles.push(entry);
+  if (store.troubles.length > 200) store.troubles = store.troubles.slice(-200);
+  await writeHausmeisterRaw(store);
+  return { entry, state: store };
+}
+
+export async function clearHausmeister({ clearNotes = false, clearScreenshots = false, clearTroubles = false } = {}) {
+  const store = await readHausmeisterRaw();
+  if (clearNotes) {
+    store.entries = [];
+  } else if (clearScreenshots) {
+    store.entries = store.entries.map((e) => ({ ...e, attachments: [] }));
+  }
+  if (clearTroubles) {
+    store.troubles = [];
+  }
+  await writeHausmeisterRaw(store);
+  return store;
+}
+
+export async function setHausmeisterPrefs({ showReplies }) {
+  const store = await readHausmeisterRaw();
+  if (typeof showReplies === 'boolean') store.showReplies = showReplies;
+  await writeHausmeisterRaw(store);
+  return store;
 }

@@ -1061,6 +1061,299 @@ details.analysis-item p {
 .toast.error { border-color: rgba(217, 107, 92, 0.7); color: #f6b3a9; }
 .toast.info { border-color: rgba(106, 169, 207, 0.65); }
 
+/* ── Hausmeister Floating Button & Chat Modal ────────────────────────────── */
+.hausmeister-fab {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid rgba(212, 162, 89, 0.65);
+  background: rgba(26, 22, 18, 0.92);
+  backdrop-filter: blur(8px);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.58);
+  z-index: 15;
+  transition: transform 0.14s, background 0.14s, border-color 0.14s;
+}
+.hausmeister-fab:hover {
+  transform: scale(1.06);
+  background: var(--bg-elevated);
+  border-color: var(--accent-hover);
+  color: var(--accent-hover);
+}
+
+.hm-modal-card {
+  max-width: 540px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.hm-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.hm-context-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hm-context-text strong { color: var(--accent); }
+
+.hm-chat-scroll {
+  flex: 1;
+  min-height: 220px;
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg-app);
+}
+
+.hm-empty {
+  text-align: center;
+  padding: 28px 14px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hm-empty strong { color: var(--accent); font-family: var(--font-display); font-size: 15px; }
+.hm-empty p { margin: 0; font-size: 12px; line-height: 1.5; }
+
+.hm-thread-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-user-bubble {
+  align-self: flex-end;
+  max-width: 90%;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px 12px 3px 12px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hm-bubble-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hm-bubble-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 3px;
+}
+
+.hm-mini-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.hm-mini-btn:hover { background: var(--bg-hover); color: var(--text); }
+.hm-mini-btn.danger:hover { color: var(--danger); }
+
+.hm-bubble-text {
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hm-att-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.hm-att-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.hm-att-thumb img {
+  width: 68px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+}
+.hm-att-thumb span {
+  font-size: 9.5px;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+.hm-reply-bubble {
+  align-self: flex-start;
+  max-width: 86%;
+  background: var(--bg-surface);
+  border: 1px solid rgba(212, 162, 89, 0.32);
+  border-radius: 12px 12px 12px 3px;
+  padding: 7px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.hm-reply-head {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--accent);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 2px;
+}
+
+.hm-composer-wrap {
+  padding: 8px 10px 10px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-zip-summary {
+  text-align: center;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+.hm-pending-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 0;
+}
+
+.hm-pending-chip {
+  position: relative;
+  width: 56px;
+  height: 42px;
+  flex-shrink: 0;
+}
+.hm-pending-chip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+}
+.hm-pending-chip button {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.hm-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hm-menu-anchor {
+  position: relative;
+}
+
+.hm-popover {
+  position: absolute;
+  bottom: 36px;
+  left: 0;
+  min-width: 215px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 50;
+}
+.hm-popover button {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  cursor: pointer;
+}
+.hm-popover button:hover { background: var(--bg-hover); color: var(--accent-hover); }
+
+.hm-subview {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  max-height: 68vh;
+}
+.hm-subview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.hm-code-preview {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 960px) {
+  .hausmeister-fab {
+    right: 12px;
+    bottom: 52px;
+  }
+}
+
 .hidden { display: none !important; }
 
 .badge {

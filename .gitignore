@@ -1,4 +1,5 @@
 data/config.local.json
+data/hausmeister/
 data/projects/*.tmp
 data/styles/*.tmp
 dist/

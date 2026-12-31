@@ -6,8 +6,8 @@ Generatives Kartographie-Studio mit kanonischer Vektor-Schicht (Polygone, Polyli
 
 ## Android (Obtainium)
 - **Repository-URL für Obtainium:** `https://github.com/Sandronym/mapbuilder`
-- Lädt automatisch die signierte APK (`MapBuilder-v*.apk`) aus den GitHub Releases.
-- Vollständig offline nutzbar inkl. lokalem Web-Server in der App, Touch-Pinch-Zoom, Datei-Import (Bilder/SVG/GeoJSON), Export nach `Downloads/MapBuilder/` und optionaler KI-API-Anbindung.
+- Lädt automatisch die signierte APK (`MapBuilder-v*.apk`) aus den GitHub Releases und aktualisiert kontinuierlich über dieselbe Signatur.
+- Vollständig offline nutzbar inkl. lokalem Web-Server in der App, Touch-Pinch-Zoom, Datei-Import (Bilder/SVG/GeoJSON), Export nach `Downloads/MapBuilder/`, optionaler KI-API-Anbindung und integriertem **Hausmeister** (Notizen, Karten-Screenshots, Troubles-Log & `.zip`-Export/Teilen).
 
 ## Desktop / Web
 ```bash

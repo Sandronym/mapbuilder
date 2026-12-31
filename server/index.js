@@ -11,8 +11,13 @@ import { analyzeStyleWithAI, extractMapFromImageWithAI, generateMapWithAI, testA
 import { extractOsmBbox } from './overpassProxy.js';
 import {
   ROOT_DIR,
+  addHausmeisterEntry,
+  addTroubleEntry,
+  clearHausmeister,
+  deleteHausmeisterEntry,
   deleteProject,
   deleteStyle,
+  getHausmeisterState,
   getProject,
   getPublicConfig,
   listProjects,
@@ -21,6 +26,8 @@ import {
   saveConfig,
   saveProject,
   saveStyle,
+  setHausmeisterPrefs,
+  updateHausmeisterEntry,
 } from './storage.js';
 
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
@@ -188,6 +195,42 @@ async function handleApi(req, res, url) {
     const body = await readJsonBody(req);
     const result = await extractOsmBbox(body);
     return sendJson(res, 200, result);
+  }
+
+  // Hausmeister & Troubles endpoints
+  if (m === 'GET' && p === '/api/hausmeister') {
+    return sendJson(res, 200, await getHausmeisterState());
+  }
+  if (m === 'POST' && p === '/api/hausmeister/entries') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 201, await addHausmeisterEntry(body));
+  }
+  const hmMatch = p.match(/^\/api\/hausmeister\/entries\/(\d+)$/);
+  if (hmMatch) {
+    const id = Number(hmMatch[1]);
+    if (m === 'PUT') {
+      const body = await readJsonBody(req);
+      const resData = await updateHausmeisterEntry(id, body.text);
+      if (!resData) return sendJson(res, 404, { error: 'Notiz nicht gefunden.' });
+      return sendJson(res, 200, resData);
+    }
+    if (m === 'DELETE') {
+      const state = await deleteHausmeisterEntry(id);
+      if (!state) return sendJson(res, 404, { error: 'Notiz nicht gefunden.' });
+      return sendJson(res, 200, { ok: true, state });
+    }
+  }
+  if (m === 'POST' && p === '/api/hausmeister/troubles') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 201, await addTroubleEntry(body));
+  }
+  if (m === 'POST' && p === '/api/hausmeister/clear') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, await clearHausmeister(body));
+  }
+  if (m === 'POST' && p === '/api/hausmeister/prefs') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, await setHausmeisterPrefs(body));
   }
 
   return sendJson(res, 404, { error: `Unbekannter API-Endpunkt: ${p}` });

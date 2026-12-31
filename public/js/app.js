@@ -18,6 +18,7 @@ import { api } from './api.js';
 import { MapStage } from './canvas/mapStage.js';
 import { renderLeftPanel, renderRightPanel } from './components/panels.js';
 import { WORLD_PRESETS, mountWorldMapPicker } from './components/worldMapPicker.js';
+import { openHausmeisterModal, recordTrouble } from './modals/hausmeisterModal.js';
 import { openSettingsModal } from './modals/settingsModal.js';
 import {
   findFeatureById,
@@ -42,6 +43,24 @@ function showToast(msg, type = 'info') {
   el.textContent = msg;
   container.appendChild(el);
   setTimeout(() => el.remove(), 3400);
+  if (type === 'error') {
+    recordTrouble({
+      source: currentScreenLabel(),
+      category: 'APP_ERROR',
+      userMessage: `Phase=${state.phase} Tool=${state.activeTool}`,
+      assistantReply: '',
+      reason: String(msg || 'Unbekannter Fehler'),
+    });
+  }
+}
+
+function currentScreenLabel() {
+  const phaseNames = { input: 'Eingabe', edit: 'Bearbeiten', style: 'Stile & Labor', filter: 'Filter', export: 'Export' };
+  const base = phaseNames[state.phase] || state.phase;
+  if (state.phase === 'input') return `${base} · ${state.inputTab}`;
+  if (state.phase === 'edit') return `${base} · ${state.activeTool}`;
+  if (state.phase === 'style') return `${base} · ${state.activeStyle.shortName || state.activeStyle.name}`;
+  return base;
 }
 
 function updateStatus() {
@@ -932,6 +951,37 @@ document.getElementById('btn-settings').onclick = () => {
     onToast: showToast,
   });
 };
+
+const hausmeisterFab = document.getElementById('btn-hausmeister-fab');
+if (hausmeisterFab) {
+  hausmeisterFab.onclick = () => {
+    openHausmeisterModal(document.getElementById('hausmeister-modal'), {
+      originScreen: currentScreenLabel(),
+      captureMapScreenshot: () => stage.exportPngDataUrl(0.75),
+      onToast: showToast,
+    });
+  };
+}
+
+// Automatically capture uncaught runtime errors into Hausmeister Troubles-Log
+window.addEventListener('error', (ev) => {
+  recordTrouble({
+    source: currentScreenLabel(),
+    category: 'RENDER_ERROR',
+    userMessage: ev.filename ? `${ev.filename}:${ev.lineno}` : 'window.error',
+    assistantReply: '',
+    reason: ev.message || 'Unbehandelter Laufzeitfehler',
+  });
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  recordTrouble({
+    source: currentScreenLabel(),
+    category: 'APP_ERROR',
+    userMessage: 'unhandledrejection',
+    assistantReply: '',
+    reason: String(ev.reason?.message || ev.reason || 'Promise abgelehnt'),
+  });
+});
 document.getElementById('btn-save').onclick = saveCurrentProject;
 document.getElementById('btn-toggle-inspector').onclick = (e) => {
   if (isMobileViewport()) {

@@ -43,6 +43,9 @@ public final class LocalMapServer {
     private final AssetManager assets;
     private final File projectsDir;
     private final File stylesDir;
+    private final File hausmeisterDir;
+    private final File hausmeisterFile;
+    private final Object hausmeisterLock = new Object();
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private ServerSocket serverSocket;
     private volatile boolean running;
@@ -53,8 +56,11 @@ public final class LocalMapServer {
         this.assets = this.context.getAssets();
         this.projectsDir = new File(this.context.getFilesDir(), "projects");
         this.stylesDir = new File(this.context.getFilesDir(), "styles");
+        this.hausmeisterDir = new File(this.context.getFilesDir(), "hausmeister");
+        this.hausmeisterFile = new File(this.hausmeisterDir, "store.json");
         this.projectsDir.mkdirs();
         this.stylesDir.mkdirs();
+        this.hausmeisterDir.mkdirs();
     }
 
     public int start() throws IOException {
@@ -357,6 +363,12 @@ public final class LocalMapServer {
                 return;
             }
 
+            // Hausmeister & Troubles endpoints
+            if (path.startsWith("/api/hausmeister")) {
+                handleHausmeisterApi(method, path, bodyStr, out);
+                return;
+            }
+
             sendJson(out, 404, "{\"error\":\"Unbekannter API-Endpunkt.\"}");
         } catch (Exception e) {
             JSONObject err = new JSONObject();
@@ -366,6 +378,172 @@ public final class LocalMapServer {
             }
             sendJson(out, 500, err.toString());
         }
+    }
+
+    private void handleHausmeisterApi(String method, String path, String bodyStr, OutputStream out) throws Exception {
+        synchronized (hausmeisterLock) {
+            JSONObject store = readHausmeisterStore();
+            if ("GET".equals(method) && "/api/hausmeister".equals(path)) {
+                sendJson(out, 200, store.toString());
+                return;
+            }
+            if ("POST".equals(method) && "/api/hausmeister/entries".equals(path)) {
+                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                String text = body.optString("text", "").trim();
+                JSONArray rawAtts = body.optJSONArray("attachments");
+                JSONArray cleanAtts = new JSONArray();
+                if (rawAtts != null) {
+                    for (int i = 0; i < Math.min(rawAtts.length(), 6); i++) {
+                        JSONObject a = rawAtts.optJSONObject(i);
+                        if (a != null && a.optString("dataUrl", "").startsWith("data:")) {
+                            cleanAtts.put(new JSONObject()
+                                    .put("name", a.optString("name", "screenshot.png"))
+                                    .put("mimeType", a.optString("mimeType", "image/png"))
+                                    .put("dataUrl", a.optString("dataUrl")));
+                        }
+                    }
+                }
+                if (text.isEmpty() && cleanAtts.length() == 0) {
+                    sendJson(out, 400, "{\"error\":\"Notiz oder Screenshot erforderlich.\"}");
+                    return;
+                }
+                JSONArray entries = store.getJSONArray("entries");
+                long maxId = 0;
+                for (int i = 0; i < entries.length(); i++) {
+                    maxId = Math.max(maxId, entries.getJSONObject(i).optLong("id", 0));
+                }
+                JSONObject entry = new JSONObject()
+                        .put("id", maxId + 1)
+                        .put("created_at", System.currentTimeMillis())
+                        .put("screen", body.optString("screen", "App").trim())
+                        .put("text", text.isEmpty() ? "(Screenshot angehängt)" : text)
+                        .put("attachments", cleanAtts);
+                entries.put(entry);
+                writeHausmeisterStore(store);
+                sendJson(out, 201, new JSONObject().put("entry", entry).put("state", store).toString());
+                return;
+            }
+            if (path.startsWith("/api/hausmeister/entries/")) {
+                long targetId = Long.parseLong(path.substring("/api/hausmeister/entries/".length()));
+                JSONArray entries = store.getJSONArray("entries");
+                if ("PUT".equals(method)) {
+                    JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                    String text = body.optString("text", "").trim();
+                    if (text.isEmpty()) {
+                        sendJson(out, 400, "{\"error\":\"Text darf nicht leer sein.\"}");
+                        return;
+                    }
+                    JSONObject edited = null;
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject e = entries.getJSONObject(i);
+                        if (e.optLong("id") == targetId) {
+                            e.put("text", text);
+                            edited = e;
+                            break;
+                        }
+                    }
+                    if (edited == null) {
+                        sendJson(out, 404, "{\"error\":\"Notiz nicht gefunden.\"}");
+                        return;
+                    }
+                    writeHausmeisterStore(store);
+                    sendJson(out, 200, new JSONObject().put("entry", edited).put("state", store).toString());
+                    return;
+                }
+                if ("DELETE".equals(method)) {
+                    JSONArray next = new JSONArray();
+                    boolean found = false;
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject e = entries.getJSONObject(i);
+                        if (e.optLong("id") == targetId) found = true;
+                        else next.put(e);
+                    }
+                    if (!found) {
+                        sendJson(out, 404, "{\"error\":\"Notiz nicht gefunden.\"}");
+                        return;
+                    }
+                    store.put("entries", next);
+                    writeHausmeisterStore(store);
+                    sendJson(out, 200, new JSONObject().put("ok", true).put("state", store).toString());
+                    return;
+                }
+            }
+            if ("POST".equals(method) && "/api/hausmeister/troubles".equals(path)) {
+                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                JSONArray troubles = store.getJSONArray("troubles");
+                long maxId = 0;
+                for (int i = 0; i < troubles.length(); i++) {
+                    maxId = Math.max(maxId, troubles.getJSONObject(i).optLong("id", 0));
+                }
+                JSONObject t = new JSONObject()
+                        .put("id", maxId + 1)
+                        .put("created_at", System.currentTimeMillis())
+                        .put("source", body.optString("source", "App"))
+                        .put("category", body.optString("category", "APP_ERROR"))
+                        .put("user_message", body.optString("userMessage", ""))
+                        .put("assistant_reply", body.optString("assistantReply", ""))
+                        .put("reason", body.optString("reason", ""));
+                troubles.put(t);
+                while (troubles.length() > 200) troubles.remove(0);
+                writeHausmeisterStore(store);
+                sendJson(out, 201, new JSONObject().put("entry", t).put("state", store).toString());
+                return;
+            }
+            if ("POST".equals(method) && "/api/hausmeister/clear".equals(path)) {
+                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                boolean clearNotes = body.optBoolean("clearNotes", false);
+                boolean clearShots = body.optBoolean("clearScreenshots", false);
+                boolean clearTroubles = body.optBoolean("clearTroubles", false);
+                if (clearNotes) {
+                    store.put("entries", new JSONArray());
+                } else if (clearShots) {
+                    JSONArray entries = store.getJSONArray("entries");
+                    for (int i = 0; i < entries.length(); i++) {
+                        entries.getJSONObject(i).put("attachments", new JSONArray());
+                    }
+                }
+                if (clearTroubles) {
+                    store.put("troubles", new JSONArray());
+                }
+                writeHausmeisterStore(store);
+                sendJson(out, 200, store.toString());
+                return;
+            }
+            if ("POST".equals(method) && "/api/hausmeister/prefs".equals(path)) {
+                JSONObject body = new JSONObject(bodyStr.isEmpty() ? "{}" : bodyStr);
+                if (body.has("showReplies")) store.put("showReplies", body.optBoolean("showReplies", true));
+                writeHausmeisterStore(store);
+                sendJson(out, 200, store.toString());
+                return;
+            }
+            sendJson(out, 404, "{\"error\":\"Unbekannter Hausmeister-Endpunkt.\"}");
+        }
+    }
+
+    private JSONObject readHausmeisterStore() {
+        try {
+            if (hausmeisterFile.exists()) {
+                JSONObject raw = new JSONObject(readFileString(hausmeisterFile));
+                if (!raw.has("entries")) raw.put("entries", new JSONArray());
+                if (!raw.has("troubles")) raw.put("troubles", new JSONArray());
+                if (!raw.has("showReplies")) raw.put("showReplies", true);
+                return raw;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            return new JSONObject()
+                    .put("entries", new JSONArray())
+                    .put("troubles", new JSONArray())
+                    .put("showReplies", true);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private void writeHausmeisterStore(JSONObject store) throws Exception {
+        hausmeisterDir.mkdirs();
+        writeFileString(hausmeisterFile, store.toString(2));
     }
 
     private JSONObject handleOsmExtract(JSONObject b) {
