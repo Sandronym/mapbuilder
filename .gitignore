@@ -1,0 +1,10 @@
+data/config.local.json
+data/projects/*.tmp
+data/styles/*.tmp
+*.log
+.DS_Store
+tmp/
+.env
+.env.local
+coverage/
+test-screenshots/

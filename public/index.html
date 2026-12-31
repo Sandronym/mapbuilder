@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MapBuilder — Generatives Kartographie-Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=IM+Fell+English:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Uncial+Antiqua&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/studio.css">
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- Top Header Bar (56px) -->
+    <header class="topbar">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="6" fill="#2b2117" stroke="#d4a259" stroke-width="1.5"/>
+            <path d="M14 5L16.8 11.5L23 14L16.8 16.5L14 23L11.2 16.5L5 14L11.2 11.5Z" fill="#d4a259"/>
+            <circle cx="14" cy="14" r="2.2" fill="#181410"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">MapBuilder</span>
+          <input id="project-title-input" class="title-input" type="text" value="Mittelland" title="Kartentitel bearbeiten" aria-label="Kartentitel">
+        </div>
+      </div>
+
+      <nav class="phase-stepper" aria-label="Arbeitsphasen">
+        <button class="phase-tab active" data-phase="input" type="button">
+          <span class="step-num">1</span><span class="step-label">Eingabe</span>
+        </button>
+        <button class="phase-tab" data-phase="edit" type="button">
+          <span class="step-num">2</span><span class="step-label">Bearbeiten</span>
+        </button>
+        <button class="phase-tab" data-phase="style" type="button">
+          <span class="step-num">3</span><span class="step-label">Stile &amp; Labor</span>
+        </button>
+        <button class="phase-tab" data-phase="filter" type="button">
+          <span class="step-num">4</span><span class="step-label">Filter</span>
+        </button>
+        <button class="phase-tab" data-phase="export" type="button">
+          <span class="step-num">5</span><span class="step-label">Export</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="btn-group">
+          <button id="btn-undo" class="icon-btn" type="button" title="Rückgängig (Strg+Z)" disabled>
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h9a4 4 0 1 1 0 8h-3"/><path d="M7 5L4 8l3 3"/></svg>
+          </button>
+          <button id="btn-redo" class="icon-btn" type="button" title="Wiederholen (Strg+Y)" disabled>
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 8H7a4 4 0 1 0 0 8h3"/><path d="M13 5l3 3-3 3"/></svg>
+          </button>
+        </div>
+
+        <button id="btn-xray" class="pill-btn" type="button" title="Vektor-Röntgen umschalten (V)">
+          <span class="dot"></span><span>Vektor</span>
+        </button>
+
+        <button id="btn-settings" class="pill-btn" type="button" title="API-Key & KI-Einstellungen">
+          <span id="ai-status-dot" class="status-dot offline"></span><span id="ai-status-label">API &amp; KI</span>
+        </button>
+
+        <button id="btn-save" class="primary-btn compact" type="button" title="Projekt lokal speichern">Speichern</button>
+
+        <button id="btn-toggle-inspector" class="icon-btn active" type="button" title="Inspektor ein-/ausblenden">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><line x1="12.5" y1="3.5" x2="12.5" y2="16.5"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Studio Workspace -->
+    <main class="workspace">
+      <aside id="left-panel" class="side-panel left-panel" aria-label="Werkzeuge und Eingabe"></aside>
+
+      <section id="stage" class="canvas-stage" aria-label="Karten-Arbeitsfläche">
+        <div id="stage-viewport" class="stage-viewport">
+          <canvas id="map-canvas" width="1200" height="720"></canvas>
+          <canvas id="overlay-canvas" width="1200" height="720"></canvas>
+        </div>
+
+        <div id="drop-overlay" class="drop-overlay hidden">
+          <div class="drop-card">
+            <strong>Bild oder Vektor hier ablegen</strong>
+            <span>PNG, JPG, WebP, SVG oder GeoJSON</span>
+          </div>
+        </div>
+
+        <div class="floating-zoom-bar">
+          <button id="btn-zoom-out" class="zoom-btn" type="button" title="Verkleinern">−</button>
+          <span id="zoom-readout" class="zoom-readout">100%</span>
+          <button id="btn-zoom-in" class="zoom-btn" type="button" title="Vergrößern">+</button>
+          <span class="divider"></span>
+          <button id="btn-zoom-fit" class="zoom-btn wide" type="button" title="An Fenster anpassen">Einpassen</button>
+          <button id="btn-grid-toggle" class="zoom-btn wide" type="button" title="Hilfsgitter">Gitter</button>
+          <button id="btn-compare-toggle" class="zoom-btn wide" type="button" title="Filter Vorher/Nachher">Vergleich</button>
+        </div>
+      </section>
+
+      <aside id="right-panel" class="side-panel right-panel" aria-label="Ebenen und Objekt-Inspektor"></aside>
+    </main>
+
+    <!-- Bottom Status Bar (30px) -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="status-hint">Bereit — Mittelland geladen. Ziehen mit Leertaste verschiebt die Ansicht.</span>
+      </div>
+      <div class="status-right">
+        <span id="status-coords" class="mono">X: — · Y: —</span>
+        <span class="sep">|</span>
+        <span id="status-counts" class="mono">0 P · 0 L · 0 Pt</span>
+        <span class="sep">|</span>
+        <span id="status-style">Tolkien Pergament</span>
+        <span class="sep">|</span>
+        <span id="status-render" class="mono">0 ms</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title"></div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

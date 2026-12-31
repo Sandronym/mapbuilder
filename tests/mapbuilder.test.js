@@ -1,0 +1,306 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { after, before, describe, it } from 'node:test';
+import { createServer } from '../server/index.js';
+import { exportMapToGeoJson } from '../shared/exporters/geojsonExporter.js';
+import { exportMapToSvg } from '../shared/exporters/svgExporter.js';
+import { generateMapFromPrompt, parseMapPrompt } from '../shared/generators/textToMap.js';
+import { importGeoJsonToMapDocument, importOverpassToMapDocument } from '../shared/importers/geojsonImporter.js';
+import { vectorizeImageData } from '../shared/importers/imageVectorizer.js';
+import { analyzeStyleFromImageData } from '../shared/importers/styleAnalyzer.js';
+import { importSvgToMapDocument } from '../shared/importers/svgImporter.js';
+import { DEMO_PRESETS, getDemoMap } from '../shared/presets/demoMaps.js';
+import { validateMapDocument } from '../shared/schema/mapDocument.js';
+import { BUILTIN_STYLES, validateStyleSpec } from '../shared/schema/styleSpec.js';
+
+describe('Schema & Presets', () => {
+  it('validates all 4 built-in demo maps', () => {
+    assert.equal(DEMO_PRESETS.length, 4);
+    for (const preset of DEMO_PRESETS) {
+      const doc = preset.build();
+      const res = validateMapDocument(doc);
+      assert.equal(res.valid, true, `Preset ${preset.id} invalid: ${res.errors.join(', ')}`);
+      assert.equal(doc.width, 1200);
+      assert.equal(doc.height, 720);
+    }
+    const mid = getDemoMap('mittelland');
+    assert.ok(mid.polygons.some((p) => p.kind === 'landmass'));
+    assert.ok(mid.polygons.some((p) => p.kind === 'forest'));
+    assert.ok(mid.polylines.some((l) => l.kind === 'mountain_ridge'));
+    assert.ok(mid.polylines.some((l) => l.kind === 'river'));
+    assert.ok(mid.points.length >= 15);
+    assert.ok(mid.labels.length >= 6);
+  });
+
+  it('validates all 3 built-in StyleSpecs', () => {
+    assert.equal(BUILTIN_STYLES.length, 3);
+    for (const style of BUILTIN_STYLES) {
+      const res = validateStyleSpec(style);
+      assert.equal(res.valid, true, `Style ${style.id} invalid: ${res.errors.join(', ')}`);
+      assert.ok(style.analysis && style.analysis.berge && style.analysis.waelder);
+    }
+  });
+});
+
+describe('Procedural Text-to-Map Generator', () => {
+  it('parses German & English prompts semantically', () => {
+    const pDe = parseMapPrompt('Ein vulkanisches Archipel mit Schnee im Norden, Wäldern und Burgen');
+    assert.equal(pDe.archetype, 'archipelago');
+    assert.equal(pDe.hasVolcano, true);
+    assert.equal(pDe.hasSnow, true);
+    assert.equal(pDe.snowDir, 'n');
+    assert.equal(pDe.hasCastles, true);
+
+    const pEn = parseMapPrompt('A northern fjord coast with forests, rivers, lakes and "Valheim"');
+    assert.equal(pEn.archetype, 'fjord');
+    assert.equal(pEn.hasForest, true);
+    assert.equal(pEn.hasRiver, true);
+    assert.equal(pEn.hasLake, true);
+    assert.deepEqual(pEn.quotedNames, ['Valheim']);
+  });
+
+  it('generates deterministic valid MapDocuments', () => {
+    const prompt = 'Ein Kontinent mit Gebirge im Norden, Wald im Osten, Fluss und Städten';
+    const a = generateMapFromPrompt(prompt, { seed: 777, detail: 0.8 });
+    const b = generateMapFromPrompt(prompt, { seed: 777, detail: 0.8 });
+    assert.equal(validateMapDocument(a).valid, true);
+    assert.equal(a.polygons.length, b.polygons.length);
+    assert.equal(a.polylines.length, b.polylines.length);
+    assert.equal(a.points.length, b.points.length);
+    assert.ok(a.polylines.some((l) => l.kind === 'mountain_ridge'));
+    assert.ok(a.polylines.some((l) => l.kind === 'river'));
+    assert.ok(a.polygons.some((p) => p.kind === 'forest'));
+  });
+});
+
+describe('Importers (SVG, GeoJSON, Overpass, Image Vectorizer, Style Analyzer)', () => {
+  it('imports SVG shapes and text into MapDocument', () => {
+    const svg = `<svg viewBox="0 0 600 400">
+      <path id="island" fill="#c9a66b" d="M 100 100 L 400 100 L 420 300 L 120 320 Z"/>
+      <polygon id="forest_north" fill="#2e7d32" points="160,140 240,140 240,220 160,220"/>
+      <path id="river_main" stroke="#1e88e5" fill="none" d="M 200 110 C 220 160, 260 220, 290 290"/>
+      <circle cx="300" cy="200" r="3" fill="#000"/>
+      <text x="260" y="180">Nordmark</text>
+    </svg>`;
+    const doc = importSvgToMapDocument(svg, { title: 'Test SVG' });
+    assert.equal(validateMapDocument(doc).valid, true);
+    assert.ok(doc.polygons.some((p) => p.kind === 'landmass'));
+    assert.ok(doc.polygons.some((p) => p.kind === 'forest'));
+    assert.ok(doc.polylines.some((l) => l.kind === 'river'));
+    assert.equal(doc.points.length, 1);
+    assert.equal(doc.labels[0].text, 'Nordmark');
+  });
+
+  it('imports GeoJSON FeatureCollection & Overpass JSON', () => {
+    const gj = {
+      type: 'FeatureCollection',
+      features: [
+        { type: 'Feature', properties: { kind: 'landmass', name: 'Eiland' }, geometry: { type: 'Polygon', coordinates: [[[10, 46], [11, 46], [11, 47], [10, 47], [10, 46]]] } },
+        { type: 'Feature', properties: { waterway: 'river', name: 'Inn' }, geometry: { type: 'LineString', coordinates: [[10.2, 46.2], [10.6, 46.5], [10.9, 46.8]] } },
+        { type: 'Feature', properties: { place: 'city', name: 'Innsbruck' }, geometry: { type: 'Point', coordinates: [10.5, 46.6] } },
+      ],
+    };
+    const doc = importGeoJsonToMapDocument(gj);
+    assert.equal(validateMapDocument(doc).valid, true);
+    assert.equal(doc.polygons.length, 1);
+    assert.equal(doc.polylines[0].kind, 'river');
+    assert.equal(doc.points[0].kind, 'city');
+
+    const overpass = {
+      elements: [
+        { type: 'node', id: 1, lat: 46.5, lon: 10.5, tags: { natural: 'peak', name: 'Gipfel' } },
+        { type: 'way', id: 2, geometry: [{ lat: 46.4, lon: 10.3 }, { lat: 46.6, lon: 10.7 }], tags: { waterway: 'river', name: 'Bach' } },
+      ],
+    };
+    const opDoc = importOverpassToMapDocument(overpass);
+    assert.equal(validateMapDocument(opDoc).valid, true);
+    assert.ok(opDoc.points.some((p) => p.kind === 'peak'));
+    assert.ok(opDoc.polylines.some((l) => l.kind === 'river'));
+  });
+
+  it('vectorizes synthetic RGBA map image and analyzes style palette', () => {
+    const w = 120;
+    const h = 80;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        // Ocean blue border
+        let r = 60, g = 120, b = 190;
+        // Tan island center
+        if (x > 22 && x < 98 && y > 14 && y < 66) {
+          r = 215; g = 192; b = 140;
+        }
+        // Green forest block
+        if (x > 55 && x < 84 && y > 24 && y < 52) {
+          r = 65; g = 128; b = 60;
+        }
+        // Dark mountain ridge strip
+        if (x > 30 && x < 48 && y > 20 && y < 56) {
+          r = 45; g = 34; b = 26;
+        }
+        rgba[i] = r;
+        rgba[i + 1] = g;
+        rgba[i + 2] = b;
+        rgba[i + 3] = 255;
+      }
+    }
+    const vec = vectorizeImageData(rgba, w, h, { mode: 'color_key', title: 'SynthMap' });
+    assert.equal(validateMapDocument(vec.document).valid, true);
+    assert.ok(vec.document.polygons.some((p) => p.kind === 'landmass'));
+    assert.ok(vec.document.polygons.some((p) => p.kind === 'forest'));
+    assert.ok(vec.stats.landRatio > 30 && vec.stats.landRatio < 85);
+
+    const styleRes = analyzeStyleFromImageData(rgba, w, h, { name: 'synth-ref.jpg' });
+    assert.equal(validateStyleSpec(styleRes.style).valid, true);
+    assert.ok(styleRes.style.analysis.berge);
+    assert.ok(styleRes.metrics.blueRatio > 0.2);
+  });
+});
+
+describe('Exporters (SVG & GeoJSON)', () => {
+  it('exports standalone layered SVG and valid GeoJSON', () => {
+    const doc = getDemoMap('mittelland');
+    const svg = exportMapToSvg(doc, BUILTIN_STYLES[0]);
+    assert.ok(svg.startsWith('<?xml'));
+    assert.ok(svg.includes('<svg xmlns="http://www.w3.org/2000/svg"'));
+    for (const layer of ['layer-ocean', 'layer-ripples', 'layer-landmasses', 'layer-biomes', 'layer-lakes', 'layer-rivers', 'layer-roads', 'layer-hills', 'layer-forests', 'layer-mountains', 'layer-settlements', 'layer-labels', 'layer-ornaments']) {
+      assert.ok(svg.includes(`id="${layer}"`), `SVG missing ${layer}`);
+    }
+    assert.ok(svg.includes('transform="translate(') && svg.includes('rotate('));
+    assert.ok(svg.includes('id="frameClip"'));
+    assert.ok(svg.includes('id="softBiome"'));
+
+    const gj = exportMapToGeoJson(doc);
+    assert.equal(gj.type, 'FeatureCollection');
+    assert.ok(gj.features.length >= doc.polygons.length + doc.polylines.length + doc.points.length);
+  });
+});
+
+describe('HTTP Server & REST API', () => {
+  let server;
+  let baseUrl;
+  let createdProjectId = null;
+  let createdStyleId = null;
+
+  before(async () => {
+    server = createServer();
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    if (createdProjectId) await fetch(`${baseUrl}/api/projects/${createdProjectId}`, { method: 'DELETE' });
+    if (createdStyleId) await fetch(`${baseUrl}/api/styles/${createdStyleId}`, { method: 'DELETE' });
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it('serves health, index.html, shared modules, and blocks traversal', async () => {
+    const h = await fetch(`${baseUrl}/api/health`).then((r) => r.json());
+    assert.equal(h.ok, true);
+
+    const html = await fetch(`${baseUrl}/`).then((r) => r.text());
+    assert.ok(html.includes('MapBuilder'));
+
+    const mod = await fetch(`${baseUrl}/shared/schema/mapDocument.js`);
+    assert.equal(mod.status, 200);
+
+    const trav = await fetch(`${baseUrl}/shared/..%2fserver/storage.js`);
+    assert.ok(trav.status === 403 || trav.status === 404);
+  });
+
+  it('supports projects CRUD and custom styles CRUD', async () => {
+    const doc = getDemoMap('archipelago');
+    doc.id = 'test-integration-proj';
+    const saveRes = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ document: doc }),
+    });
+    assert.equal(saveRes.status, 201);
+    const saved = await saveRes.json();
+    createdProjectId = saved.project.id;
+
+    const loaded = await fetch(`${baseUrl}/api/projects/${createdProjectId}`).then((r) => r.json());
+    assert.equal(loaded.project.title, doc.title);
+
+    const stRes = await fetch(`${baseUrl}/api/styles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ style: { ...BUILTIN_STYLES[0], id: 'test-custom-style', name: 'Test Stil', builtin: false } }),
+    });
+    assert.equal(stRes.status, 201);
+    createdStyleId = 'test-custom-style';
+    const listRes = await fetch(`${baseUrl}/api/styles`).then((r) => r.json());
+    assert.ok(listRes.styles.some((s) => s.id === 'test-custom-style'));
+  });
+
+  it('masks API keys in GET /api/config and validates bad JSON', async () => {
+    const cfg = await fetch(`${baseUrl}/api/config`).then((r) => r.json());
+    assert.equal('apiKey' in cfg, false, 'GET /api/config must NEVER expose raw apiKey');
+    assert.equal(typeof cfg.configured, 'boolean');
+
+    const bad = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    assert.equal(bad.status, 400);
+  });
+
+  it('extracts OSM bbox (live or graceful deterministic fallback)', async () => {
+    const res = await fetch(`${baseUrl}/api/osm/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ south: 46.5, west: 11.0, north: 47.0, east: 11.8, title: 'Test Alpen' }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(validateMapDocument(data.document).valid, true);
+    assert.ok(['overpass', 'fallback'].includes(data.source));
+    assert.ok(data.notice && data.notice.length > 5);
+  });
+});
+
+describe('Frontend Syntax & Static DOM Integrity', () => {
+  const walkJs = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkJs(full));
+      else if (ent.name.endsWith('.js')) out.push(full);
+    }
+    return out;
+  };
+
+  it('passes node --check syntax check on all JS modules', () => {
+    const files = [...walkJs('shared'), ...walkJs('server'), ...walkJs('public/js')];
+    assert.ok(files.length >= 18);
+    for (const file of files) {
+      execFileSync(process.execPath, ['--check', file]);
+    }
+  });
+
+  it('matches every getElementById / querySelector #id reference against HTML/JS templates', () => {
+    const sources = [
+      fs.readFileSync('public/index.html', 'utf8'),
+      fs.readFileSync('public/js/components/panels.js', 'utf8'),
+      fs.readFileSync('public/js/modals/settingsModal.js', 'utf8'),
+      fs.readFileSync('public/js/components/worldMapPicker.js', 'utf8'),
+    ].join('\n');
+    const declaredIds = new Set([...sources.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    const jsFiles = ['public/js/app.js', 'public/js/canvas/mapStage.js', 'public/js/modals/settingsModal.js'];
+    const missing = [];
+    for (const f of jsFiles) {
+      const text = fs.readFileSync(f, 'utf8');
+      for (const m of text.matchAll(/(?:getElementById\(['"]([^'"]+)['"]\)|querySelector\(['"]#([^'"]+)['"]\))/g)) {
+        const id = m[1] || m[2];
+        if (!declaredIds.has(id)) missing.push(`${f}: #${id}`);
+      }
+    }
+    assert.deepEqual(missing, [], `Unmatched DOM IDs: ${missing.join(', ')}`);
+  });
+});

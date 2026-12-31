@@ -1,0 +1,14 @@
+{
+  "name": "mapbuilder",
+  "version": "1.0.0",
+  "description": "Generative cartography studio with canonical vector IR, pluggable procedural style renderers, and multi-source importers.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/mapbuilder.test.js"
+  },
+  "license": "MIT"
+}
